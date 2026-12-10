@@ -278,6 +278,23 @@ HRESULT VideoCapture::StreamFrom(IMFMediaSource* source, const DeviceInfo& dev, 
         modes.push_back(m);
         types.push_back(t);
     }
+    // Windows offers its own decoded NV12 copy of every MJPEG mode, with half the
+    // color detail gone. It gives itself away when the card's real raw format
+    // (YUY2) can't go nearly as fast at that size. Decode the MJPEG ourselves.
+    for (size_t i = modes.size(); i-- > 0;) {
+        const VideoMode m = modes[i];
+        if (m.subtype != MFVideoFormat_NV12) continue;
+        bool compressed = false, raw = false, rawKeepsUp = false;
+        for (const VideoMode& o : modes) {
+            compressed |= o.subtype == MFVideoFormat_MJPG && o.Key() == m.Key();
+            if (o.subtype != MFVideoFormat_YUY2 || o.width != m.width || o.height != m.height) continue;
+            raw = true;
+            rawKeepsUp |= o.Fps() > m.Fps() * 0.9;
+        }
+        if (!compressed || !raw || rawKeepsUp) continue;
+        modes.erase(modes.begin() + i);
+        types.erase(types.begin() + i);
+    }
     if (modes.empty()) return MF_E_INVALIDMEDIATYPE;
 
     const int idx = PickMode(modes, modeKey, tooSlow_);
@@ -332,6 +349,7 @@ HRESULT VideoCapture::StreamFrom(IMFMediaSource* source, const DeviceInfo& dev, 
     Frame proto;
     ReadOutputType(reader.Get(), proto);
     proto.mjpegSource = mode.subtype == MFVideoFormat_MJPG;
+    if (mode.Fps() > 1) proto.fps = float(mode.Fps());
     {
         std::lock_guard<std::mutex> lock(mutex_);
         status_.modes = modes;
@@ -358,6 +376,7 @@ HRESULT VideoCapture::StreamFrom(IMFMediaSource* source, const DeviceInfo& dev, 
         if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) ReadOutputType(reader.Get(), proto);
         if (!sample) continue;
         Frame f = proto;
+        QueryPerformanceCounter(reinterpret_cast<LARGE_INTEGER*>(&f.time));
         f.sample = std::move(sample);
         onFrame_(std::move(f));
 

@@ -8,7 +8,7 @@
 // Volume runs 0..kMaxVolume; above 1.0 the audio bridge boosts the samples.
 constexpr float kMaxVolume = 2.0f;
 
-enum class UiId { None, Mute, Volume, Screenshot, Stats, Pin, Settings, Fullscreen };
+enum class UiId { None, Mute, Volume, Screenshot, Smooth, Stats, Pin, Settings, Fullscreen };
 
 struct RectF {
     float l = 0, t = 0, r = 0, b = 0;
@@ -32,7 +32,7 @@ struct UiLayout {
 struct UiState {
     bool barVisible = true;
     UiId hover = UiId::None, pressed = UiId::None;
-    bool muted = false, fullscreen = false, onTop = false, stats = false;
+    bool muted = false, fullscreen = false, onTop = false, stats = false, smooth = false;
     float volume = 1.0f;
     std::wstring statsText;
 };

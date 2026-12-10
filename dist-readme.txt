@@ -11,6 +11,11 @@ Controls: move the mouse to show the control bar (hover a button to see
 what it does). Double-click = fullscreen, scroll = volume (up to 200%), M = mute,
 S = screenshot, right-click = settings.
 
+Better picture: right-click > Scaling > AI (or Enhanced). [ and ] adjust sharpness.
+
+Smooth motion: press G to generate extra frames up to your monitor's refresh
+rate (any DirectX 11 graphics card). Adds a slight delay; press G again to turn off.
+
 Nothing showing?
 - "Capture card is busy": close OBS / Discord / browser tabs using it.
 - "Windows is blocking camera access": Settings > Privacy & security >
