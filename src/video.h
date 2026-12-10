@@ -14,6 +14,8 @@ struct Frame {
     UINT32 nominalRange = 0;  // MFNominalRange, 0 = unknown
     UINT32 yuvMatrix = 0;     // MFVideoTransferMatrix, 0 = unknown
     bool mjpegSource = false;
+    float fps = 60;     // what the card promises
+    LONGLONG time = 0;  // QueryPerformanceCounter when it arrived
 };
 
 enum class VideoState { Searching, Opening, Running, Busy, Blocked, Error };

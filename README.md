@@ -20,10 +20,37 @@ Move the mouse to show the controls. Hover any button to see what it does.
 | Fullscreen | Double-click |
 | Volume | Scroll wheel (up to 200%) |
 | Mute | `M` |
+| Smooth motion | `G` (frame generation, see below) |
 | Screenshot | `S` (saved to Pictures › CapView) |
 | Settings | Right-click |
 
 Settings let you pick the video/audio source, quality, and scaling.
+
+## Picture quality
+
+Right-click › **Scaling**:
+
+- **AI**: a small neural network cleans up what cheap USB capture cards do to the
+  picture (blocks, noise, halos, smeared colors) while enlarging it. Uses more GPU;
+  if yours is too slow, CapView falls back to Enhanced by itself. **AI resolution**
+  sets its output: match the window (best), 1080p, 1440p or 4K.
+- **Enhanced**: cleaner edges and sharpening for very little GPU. Best for good cards.
+
+**Sharpness** adjusts both, or use the `[` and `]` keys.
+
+## Smooth motion
+
+Press `G` and CapView generates extra frames to match your monitor: a 60 fps game
+plays at 120, 144, 165… fps. 30 fps games are detected and smoothed too, even on a
+60 Hz monitor.
+
+- Works on any graphics card with DirectX 11 (NVIDIA, AMD, Intel). Nothing to set up:
+  it adapts to your monitor, the game's frame rate, and how fast your GPU is.
+- Combined with AI scaling, generated frames are made from the cleaned-up picture.
+- It needs the next real frame before it can draw the ones in between, so the picture
+  runs about 19 ms later for 60 fps games and 35 ms for 30 fps games, plus one
+  monitor refresh with AI scaling. Leave it off when every millisecond counts.
+- Press `I` to see what it's doing.
 
 ## Build it yourself
 
