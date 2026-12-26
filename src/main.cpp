@@ -28,6 +28,8 @@ enum : UINT {
     ID_AI_1440,
     ID_AI_2160,
     ID_SMOOTH,
+    ID_RECORD,
+    ID_OPEN_RECORDINGS,
     ID_ASPECT,
     ID_TEARING,
     ID_OPEN_SCREENSHOTS,
@@ -44,6 +46,7 @@ static const ULONGLONG kIdleMs = 2500;  // hide the bar and cursor after this lo
 
 static HWND g_hwnd;
 static Settings g_set;
+static Recorder g_recorder;  // outlives the two that feed it
 static VideoCapture g_video;
 static AudioBridge g_audio;
 static Renderer g_renderer;
@@ -169,6 +172,31 @@ static void ToggleSmooth() {
     g_renderer.ShowOsd(g_set.smoothMotion ? L"Smooth motion on" : L"Smooth motion off");
     PushOptions();
     PushUi();
+}
+
+// Shows how the recording is doing.
+static void UpdateRecording() {
+    const Recorder::Status r = g_recorder.GetStatus();
+    wchar_t text[64] = L"";
+    if (r.on) swprintf_s(text, L"%d:%02d  ·  %.1f GB", int(r.seconds) / 60, int(r.seconds) % 60, r.bytes / double(1 << 30));
+    if (r.on == g_ui.recording && g_ui.recordText == text) return;
+    g_ui.recording = r.on;
+    g_ui.recordText = text;
+    PushUi();
+}
+
+static void ToggleRecording() {
+    if (g_recorder.GetStatus().on) {
+        g_recorder.Stop(false);  // says so itself when the file is finished
+    } else if (!g_videoRunning) {
+        g_renderer.ShowOsd(L"Nothing to record yet");
+    } else if (!g_video.GetStatus().recordable) {
+        g_renderer.ShowOsd(L"Can't record: this card sends uncompressed video");
+    } else {
+        g_recorder.Start(RecordingDir() + TimedName() + L".mkv", [](const std::wstring& m) { g_renderer.ShowOsd(m); });
+        g_renderer.ShowOsd(L"Recording  (R to stop)");
+    }
+    UpdateRecording();
 }
 
 static void SetSharpness(int percent) {
@@ -308,7 +336,9 @@ static void ShowSettingsMenu(int x, int y, bool aboveAnchor) {
     item(menu, ID_ASPECT, L"Keep aspect ratio\tA", g_set.keepAspect);
     item(menu, ID_TEARING, L"Lowest latency (may tear)", g_set.allowTearing);
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    item(menu, ID_RECORD, g_ui.recording ? L"Stop recording\tR" : L"Record\tR", false);
     item(menu, ID_OPEN_SCREENSHOTS, L"Open screenshots folder", false);
+    item(menu, ID_OPEN_RECORDINGS, L"Open recordings folder", false);
     item(menu, ID_OPEN_LOG, L"Open log file", false);
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     item(menu, ID_EXIT, L"Exit", false);
@@ -352,6 +382,10 @@ static void ShowSettingsMenu(int x, int y, bool aboveAnchor) {
             case ID_OPEN_SCREENSHOTS:
                 ShellExecuteW(nullptr, L"open", ScreenshotDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                 break;
+            case ID_RECORD: ToggleRecording(); break;
+            case ID_OPEN_RECORDINGS:
+                ShellExecuteW(nullptr, L"open", RecordingDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                break;
             case ID_OPEN_LOG: ShellExecuteW(nullptr, L"open", LogPath().c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
             case ID_EXIT: PostMessageW(g_hwnd, WM_CLOSE, 0, 0); break;
         }
@@ -365,6 +399,7 @@ static void Activate(UiId id) {
     switch (id) {
         case UiId::Mute: ToggleMute(); break;
         case UiId::Screenshot: g_renderer.RequestScreenshot(); break;
+        case UiId::Record: ToggleRecording(); break;
         case UiId::Smooth: ToggleSmooth(); break;
         case UiId::Stats: ToggleStats(); break;
         case UiId::Pin: ToggleTopmost(); break;
@@ -453,6 +488,7 @@ static bool OnKey(WPARAM key) {
         case 'A': ToggleAspect(); return true;
         case 'T': ToggleTopmost(); return true;
         case 'S': g_renderer.RequestScreenshot(); return true;
+        case 'R': ToggleRecording(); return true;
         case 'I': ToggleStats(); return true;
         case 'G': ToggleSmooth(); return true;
         case VK_OEM_4: SetSharpness(g_set.sharpness - 10); return true;  // [
@@ -515,6 +551,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_TIMER:
             if (wp == kUiTimer) {
                 RefreshBar();
+                UpdateRecording();
                 g_audio.SetDelay(g_renderer.PictureDelay());
             }
             return 0;
@@ -544,6 +581,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ShowWindow(hwnd, SW_HIDE);
             g_video.Stop();
             g_audio.Stop();
+            g_recorder.Stop(true);
             g_renderer.Shutdown();
             DestroyWindow(hwnd);
             return 0;
@@ -613,9 +651,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int showCmd) {
     g_audio.SetVolume(g_set.volume);
     g_audio.SetMute(g_set.muted);
     g_audio.SetInput(g_set.audioDevice);
-    g_audio.Start(g_hwnd, WM_APP_AUDIO);
+    g_audio.Start(&g_recorder, g_hwnd, WM_APP_AUDIO);
     g_video.Select(g_set.videoDevice, g_set.modeKey);
-    g_video.Start([](Frame&& f) { g_renderer.SubmitFrame(std::move(f)); }, g_hwnd, WM_APP_VIDEO);
+    g_video.Start([](Frame&& f) { g_renderer.SubmitFrame(std::move(f)); }, &g_recorder, g_hwnd, WM_APP_VIDEO);
 
     ShowWindow(g_hwnd, g_set.maximized ? SW_SHOWMAXIMIZED : showCmd);
     if (g_set.alwaysOnTop) ApplyTopmost();

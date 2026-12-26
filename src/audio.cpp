@@ -207,7 +207,8 @@ std::vector<std::wstring> AudioBridge::EnumInputs() {
     return names;
 }
 
-void AudioBridge::Start(HWND notifyWnd, UINT notifyMsg) {
+void AudioBridge::Start(Recorder* recorder, HWND notifyWnd, UINT notifyMsg) {
+    recorder_ = recorder;
     notifyWnd_ = notifyWnd;
     notifyMsg_ = notifyMsg;
     wake_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -374,6 +375,8 @@ HRESULT AudioBridge::Stream(IMMDevice* in, IMMDevice* out) {
     const UINT32 drift = rate * kDriftMs / 1000;
     const SampleType sampleType = SampleTypeOf(rfmt);
     if (sampleType == SampleType::Unknown) Log(L"audio: unknown sample format, volume boost above 100%% disabled");
+    const SoundFormat recorded = {sampleType == SampleType::Unknown ? 0 : rate, rfmt->nChannels, rfmt->wBitsPerSample,
+                                  sampleType == SampleType::Float32};
     volumeDirty_ = true;
     bool renderStarted = false;
     UINT64 underruns = 0, skips = 0;
@@ -466,8 +469,12 @@ HRESULT AudioBridge::Stream(IMMDevice* in, IMMDevice* out) {
             BYTE* data = nullptr;
             UINT32 frames = 0;
             DWORD flags = 0;
-            if (FAILED(hr = capture->GetBuffer(&data, &frames, &flags, nullptr, nullptr))) break;
+            UINT64 time = 0;
+            if (FAILED(hr = capture->GetBuffer(&data, &frames, &flags, nullptr, &time))) break;
             const UINT32 outFrames = UINT32(UINT64(frames) * capBlock / block);
+            if (recorder_)
+                recorder_->AddSound(recorded, (flags & AUDCLNT_BUFFERFLAGS_SILENT) ? nullptr : data, outFrames,
+                                    (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) ? 0 : LONGLONG(time));
             hr = push((flags & AUDCLNT_BUFFERFLAGS_SILENT) ? nullptr : data, outFrames);
             capture->ReleaseBuffer(frames);
             if (FAILED(hr)) break;

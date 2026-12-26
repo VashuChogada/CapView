@@ -1039,6 +1039,7 @@ void Renderer::DrawBar() {
                 on = ui.muted;
                 break;
             case UiId::Screenshot: glyph = Glyph::Camera; break;
+            case UiId::Record: glyph = L"\xE7C8"; on = ui.recording; break;
             case UiId::Smooth: glyph = L"\xEC4A"; on = ui.smooth; break;  // speedometer
             case UiId::Stats: glyph = Glyph::Info; on = ui.stats; break;
             case UiId::Pin: glyph = Glyph::Pin; on = ui.onTop; break;
@@ -1101,9 +1102,17 @@ void Renderer::DrawStats() {
     DrawPill(text, smallFmt_.Get(), float(bbW_) - 16 * scale_, 16 * scale_, 1.0f, true);
 }
 
+// A red dot with the time, in the corner. It isn't in the recording.
+void Renderer::DrawRecording() {
+    const float s = scale_;
+    DrawPill(L"     " + cur_.ui.recordText, smallFmt_.Get(), 16 * s, 16 * s, 1.0f, false);
+    brush_->SetColor(kAccent);
+    d2dTarget_->FillEllipse({{34 * s, 16 * s + 7 * s + 8 * s}, 5 * s, 5 * s}, brush_.Get());
+}
+
 void Renderer::DrawOverlay(float osdAlpha) {
-    const bool showBar = barAlpha_ > 0.01f, showStats = cur_.ui.stats;
-    if (!d2dTarget_ || (hasVideo_ && !showBar && !showStats && osdAlpha <= 0)) return;
+    const bool showBar = barAlpha_ > 0.01f, showStats = cur_.ui.stats, recording = cur_.ui.recording;
+    if (!d2dTarget_ || (hasVideo_ && !showBar && !showStats && !recording && osdAlpha <= 0)) return;
     const float s = scale_, W = float(bbW_), H = float(bbH_);
     d2dTarget_->BeginDraw();
 
@@ -1114,7 +1123,8 @@ void Renderer::DrawOverlay(float osdAlpha) {
         DrawText(cur_.sub, bodyFmt_.Get(), 48 * s, mid + 20 * s, W - 48 * s, mid + 100 * s, White(0.55f));
     }
     if (showStats) DrawStats();
-    if (osdAlpha > 0) DrawPill(cur_.osd, osdFmt_.Get(), 16 * s, 16 * s, osdAlpha, false);
+    if (recording) DrawRecording();
+    if (osdAlpha > 0) DrawPill(cur_.osd, osdFmt_.Get(), 16 * s, (recording ? 56 : 16) * s, osdAlpha, false);
     if (showBar) DrawBar();
 
     if (d2dTarget_->EndDraw() == D2DERR_RECREATE_TARGET) {
@@ -1155,12 +1165,7 @@ void Renderer::SaveScreenshot() {
 
 void Renderer::WriteScreenshot(const std::vector<BYTE>& pixels, UINT w, UINT h, UINT pitch) {
     const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
-    SYSTEMTIME t;
-    GetLocalTime(&t);
-    wchar_t name[64];
-    swprintf_s(name, L"\\CapView %04u-%02u-%02u %02u.%02u.%02u.png", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute,
-               t.wSecond);
-    const std::wstring path = ScreenshotDir() + name;
+    const std::wstring path = ScreenshotDir() + TimedName() + L".png";
     HRESULT hr;
     {
         ComPtr<IWICImagingFactory> wic;

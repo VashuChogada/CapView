@@ -11,6 +11,7 @@ if not defined VSDIR (
 call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
 
 if not exist build mkdir build
+if not defined CAPVIEW_OUT set "CAPVIEW_OUT=build\CapView.exe"
 
 rem Frame generation and scaling shaders become C headers (fxc ships with the Windows SDK).
 call :shader CSLumaColor cs_5_0 CSLuma framegen /DFROM_COLOR || exit /b 1
@@ -53,12 +54,12 @@ call :shader CSNetLast cs_5_0 CSNet neural /DLAST || exit /b 1
 if "%1"=="shaders" exit /b 0
 
 rc /nologo /i src /fo build\app.res src\app.rc || exit /b 1
-cl /nologo /std:c++17 /utf-8 /O2 /MT /EHsc /W3 /DUNICODE /D_UNICODE /Ibuild /Fo:build\ /Fe:build\CapView.exe ^
-  src\main.cpp src\ui.cpp src\video.cpp src\audio.cpp src\renderer.cpp src\framegen.cpp src\neural.cpp src\settings.cpp src\util.cpp build\app.res ^
+cl /nologo /std:c++17 /utf-8 /O2 /MT /EHsc /W3 /DUNICODE /D_UNICODE /Ibuild /Fo:build\ /Fe:"%CAPVIEW_OUT%" ^
+  src\main.cpp src\ui.cpp src\video.cpp src\jpeg.cpp src\recorder.cpp src\audio.cpp src\renderer.cpp src\framegen.cpp src\neural.cpp src\settings.cpp src\util.cpp build\app.res ^
   /link /SUBSYSTEM:WINDOWS /MANIFEST:NO ^
   mfplat.lib mf.lib mfreadwrite.lib mfuuid.lib d3d11.lib dxgi.lib d3dcompiler.lib d2d1.lib dwrite.lib windowscodecs.lib ^
   ole32.lib user32.lib gdi32.lib shell32.lib avrt.lib cfgmgr32.lib dwmapi.lib || exit /b 1
-echo Built build\CapView.exe
+echo Built %CAPVIEW_OUT%
 exit /b 0
 
 rem :shader <name> <target> <entry point> [file, default framegen] [extra switch]
