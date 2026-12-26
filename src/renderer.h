@@ -66,7 +66,8 @@ private:
     void CountSmooth(double now);
     ID3D11ShaderResourceView* SmoothPicture(double now);
     double RefreshPeriod() const;
-    void CheckPace(double now);
+    void FollowMonitor();
+    void WaitForRefresh();
     void DrawPass(ID3D11RenderTargetView* rtv, const D3D11_VIEWPORT& vp, ID3D11PixelShader* ps,
                   ID3D11ShaderResourceView* srv0, ID3D11ShaderResourceView* srv1, ID3D11SamplerState* sampler);
     void Draw(float osdAlpha, double now);
@@ -136,12 +137,9 @@ private:
     bool pacerStale_ = true;
     double timeA_ = 0, timeB_ = 0, lastFrameTime_ = 0, checkAt_ = 0, refresh_ = 1.0 / 60;
 
-    // With several monitors, Windows may pace us by a faster one than the one
-    // we're on. Then we wait for our own monitor instead.
-    ComPtr<IDXGIOutput> vblank_;
-    bool paceChecked_ = false;
-    UINT paceCount_ = 0;
-    double paceStart_ = 0;
+    HMONITOR monitor_ = nullptr;   // the one the window is on
+    ComPtr<IDXGIOutput> vblank_;   // and its refreshes; null = Windows sets the pace
+    int shortWaits_ = 0;           // refreshes in a row that came at once
 
     // What smooth motion did since the last line in the log.
     struct SmoothStats {
