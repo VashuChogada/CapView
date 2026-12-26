@@ -513,7 +513,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetVolume(g_set.volume + (GET_WHEEL_DELTA_WPARAM(wp) > 0 ? 0.05f : -0.05f), true);
             return 0;
         case WM_TIMER:
-            if (wp == kUiTimer) RefreshBar();
+            if (wp == kUiTimer) {
+                RefreshBar();
+                g_audio.SetDelay(g_renderer.PictureDelay());
+            }
             return 0;
         case WM_SETCURSOR:
             if (LOWORD(lp) == HTCLIENT) {

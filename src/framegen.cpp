@@ -11,10 +11,15 @@
 #include "fx_CSAgree.h"
 #include "fx_CSAgreeFine.h"
 #include "fx_CSMoving.h"
+#include "fx_CSCover.h"
 #include "fx_CSMedian.h"
 #include "fx_CSMedianMid.h"
 #include "fx_CSTrust.h"
 #include "fx_CSPull.h"
+#include "fx_CSPick.h"
+#include "fx_CSGuess.h"
+#include "fx_CSPlane.h"
+#include "fx_CSGround.h"
 #include "fx_CSCheck.h"
 #include "fx_CSCut.h"
 #include "fx_CSSplat.h"
@@ -25,7 +30,9 @@
 // How far CSAgree looks, pass by pass, in grid cells. Always an even number of passes.
 static const std::initializer_list<UINT> kCoarseStrides = {2, 1}, kFineStrides = {4, 1};
 
-enum : UINT { kCoarsest = 1, kTemporal = 2, kTaps4 = 4, kWide = 8, kFastWarp = 16 };  // F_* in framegen.hlsl
+static constexpr UINT kPicksX = 64, kPicksY = 32, kGuesses = 128;  // same in framegen.hlsl
+
+enum : UINT { kCoarsest = 1, kTemporal = 2, kTaps4 = 4, kWide = 8, kFastWarp = 16, kBack = 32 };  // F_* in framegen.hlsl
 
 // ---------------------------------------------------------------- setup
 
@@ -47,10 +54,15 @@ bool FrameGen::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
     cs(fx_CSAgree, sizeof(fx_CSAgree), agree_);
     cs(fx_CSAgreeFine, sizeof(fx_CSAgreeFine), agreeFine_);
     cs(fx_CSMoving, sizeof(fx_CSMoving), moving_);
+    cs(fx_CSCover, sizeof(fx_CSCover), makeCover_);
     cs(fx_CSMedian, sizeof(fx_CSMedian), median_);
     cs(fx_CSMedianMid, sizeof(fx_CSMedianMid), medianMid_);
     cs(fx_CSTrust, sizeof(fx_CSTrust), trust_);
     cs(fx_CSPull, sizeof(fx_CSPull), pull_);
+    cs(fx_CSPick, sizeof(fx_CSPick), pick_);
+    cs(fx_CSGuess, sizeof(fx_CSGuess), guess_);
+    cs(fx_CSPlane, sizeof(fx_CSPlane), plane_);
+    cs(fx_CSGround, sizeof(fx_CSGround), onGround_);
     cs(fx_CSCheck, sizeof(fx_CSCheck), check_);
     cs(fx_CSCut, sizeof(fx_CSCut), cut_);
     cs(fx_CSSplat, sizeof(fx_CSSplat), splat_);
@@ -70,23 +82,9 @@ bool FrameGen::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
     cb.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     check(dev->CreateBuffer(&cb, nullptr, &params_));
 
-    D3D11_BUFFER_DESC sb{};
-    sb.ByteWidth = 16;
-    sb.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
-    sb.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
-    D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
-    ud.Format = DXGI_FORMAT_R32_TYPELESS;
-    ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
-    ud.Buffer.NumElements = 4;
-    ud.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
-    D3D11_SHADER_RESOURCE_VIEW_DESC rd{};
-    rd.Format = DXGI_FORMAT_R32_TYPELESS;
-    rd.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX;
-    rd.BufferEx.NumElements = 4;
-    rd.BufferEx.Flags = D3D11_BUFFEREX_SRV_FLAG_RAW;
-    check(dev->CreateBuffer(&sb, nullptr, &stats_));
-    if (ok) check(dev->CreateUnorderedAccessView(stats_.Get(), &ud, &statsUav_));
-    if (ok) check(dev->CreateShaderResourceView(stats_.Get(), &rd, &statsSrv_));
+    // Sizes as laid out in framegen.hlsl.
+    ok = ok && MakeBuf(32, stats_) && MakeBuf(kPicksX * kPicksY * 20, picks_) &&
+         MakeBuf(kGuesses * 40, guesses_) && MakeBuf(80, ground_);
 
     flowTimer_.Create(dev);
     warpTimer_.Create(dev);
@@ -99,6 +97,26 @@ bool FrameGen::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
 }
 
 void FrameGen::Release() { *this = FrameGen(); }
+
+bool FrameGen::MakeBuf(UINT bytes, Buf& out) {
+    D3D11_BUFFER_DESC d{};
+    d.ByteWidth = bytes;
+    d.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+    d.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+    D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
+    ud.Format = DXGI_FORMAT_R32_TYPELESS;
+    ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+    ud.Buffer.NumElements = bytes / 4;
+    ud.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
+    D3D11_SHADER_RESOURCE_VIEW_DESC rd{};
+    rd.Format = DXGI_FORMAT_R32_TYPELESS;
+    rd.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX;
+    rd.BufferEx.NumElements = bytes / 4;
+    rd.BufferEx.Flags = D3D11_BUFFEREX_SRV_FLAG_RAW;
+    return SUCCEEDED(dev_->CreateBuffer(&d, nullptr, &out.buf)) &&
+           SUCCEEDED(dev_->CreateUnorderedAccessView(out.buf.Get(), &ud, &out.uav)) &&
+           SUCCEEDED(dev_->CreateShaderResourceView(out.buf.Get(), &rd, &out.srv));
+}
 
 bool FrameGen::MakeTex(UINT w, UINT h, DXGI_FORMAT fmt, Tex& out) {
     out = Tex();
@@ -145,6 +163,8 @@ bool FrameGen::EnsureTextures(const D3D11_TEXTURE2D_DESC& src) {
         if (std::min(w, h) <= 20) break;
     }
     ok = ok && levels_ >= 2;
+    for (Tex& t : overlay_) ok = ok && MakeTex(pyramid_[0][0].w, pyramid_[0][0].h, DXGI_FORMAT_R8G8B8A8_UNORM, t);
+    ok = ok && MakeTex(pyramid_[0][0].w, pyramid_[0][0].h, DXGI_FORMAT_R8G8B8A8_UNORM, cover_);
     if (ok) {
         const UINT gw = pyramid_[0][1].w, gh = pyramid_[0][1].h;
         for (int i = 0; i < 2; ++i)
@@ -168,7 +188,7 @@ bool FrameGen::EnsureTextures(const D3D11_TEXTURE2D_DESC& src) {
 
 void FrameGen::Dispatch(ID3D11ComputeShader* cs, Params p, const Tex& grid,
                         std::initializer_list<ID3D11ShaderResourceView*> in,
-                        std::initializer_list<ID3D11UnorderedAccessView*> out) {
+                        std::initializer_list<ID3D11UnorderedAccessView*> out, UINT groupsX, UINT groupsY) {
     p.videoSize[0] = float(w_);
     p.videoSize[1] = float(h_);
     p.gridSize[0] = float(grid.w);
@@ -185,7 +205,8 @@ void FrameGen::Dispatch(ID3D11ComputeShader* cs, Params p, const Tex& grid,
     ctx_->CSSetSamplers(0, 1, linear_.GetAddressOf());
     ctx_->CSSetUnorderedAccessViews(0, UINT(out.size()), out.begin(), nullptr);
     ctx_->CSSetShaderResources(0, UINT(in.size()), in.begin());
-    ctx_->Dispatch((grid.w + 7) / 8, (grid.h + 7) / 8, 1);
+    if (groupsX) ctx_->Dispatch(groupsX, groupsY, 1);
+    else ctx_->Dispatch((grid.w + 7) / 8, (grid.h + 7) / 8, 1);
     ctx_->CSSetShaderResources(0, kMaxInputs, noSrv);
     ctx_->CSSetUnorderedAccessViews(0, 3, noUav, nullptr);
 }
@@ -196,8 +217,16 @@ void FrameGen::EstimateFlow(int prev, int next) {
     const int src[2] = {prev, next}, dst[2] = {next, prev};
     // Holds until the pyramids are next rebuilt; the same for both directions.
     const Tex* moving = movingTex_;
-    Dispatch(moving_.Get(), Params{}, moving[0], {pyramid_[prev][0].srv.Get(), pyramid_[next][0].srv.Get()},
-             {moving[0].uav.Get()});
+    Params m{};
+    m.flags = hasPrevFlow_ ? kTemporal : 0;
+    const Tex& before = overlay_[overlayNow_];
+    overlayNow_ ^= 1;
+    Dispatch(moving_.Get(), m, moving[0],
+             {pyramid_[prev][0].srv.Get(), pyramid_[next][0].srv.Get(), before.srv.Get(), nullptr,
+              moving[std::min(5, levels_ - 1)].srv.Get()},
+             {moving[0].uav.Get(), overlay_[overlayNow_].uav.Get()});
+    Dispatch(makeCover_.Get(), m, cover_, {nullptr, nullptr, overlay_[overlayNow_].srv.Get()},
+             {nullptr, cover_.uav.Get()});
     for (int l = 1; l < levels_; ++l)
         Dispatch(luma_.Get(), Params{}, moving[l], {moving[l - 1].srv.Get()}, {moving[l].uav.Get()});
     for (int l = levels_ - 1; l >= 1; --l) {
@@ -285,20 +314,44 @@ bool FrameGen::Push(ID3D11Texture2D* frame, bool estimate) {
         p.lumaSize[1] = float(pyramid_[0][0].h);
         for (int d = 0; d < 2; ++d) {
             const Tex* trusted = temp_[d];  // [1] is grid size
-            const int top = std::min(levels_ - 1, 5);
+            const int top = std::min(levels_ - 1, 6);
             Dispatch(trust_.Get(), p, mid_, {nullptr, nullptr, raw_[d].srv.Get(), raw_[d ^ 1].srv.Get()},
                      {trusted[1].uav.Get()});
             for (int l = 2; l <= top; ++l)
                 Dispatch(pull_.Get(), p, trusted[l], {nullptr, nullptr, trusted[l - 1].srv.Get()}, {trusted[l].uav.Get()});
+            if (d == 0) {
+                Dispatch(pick_.Get(), p, mid_, {nullptr, nullptr, trusted[1].srv.Get(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                          nullptr, nullptr, nullptr, overlay_[overlayNow_].srv.Get()},
+                         {picks_.uav.Get()}, kPicksX / 8, kPicksY / 8);
+                Dispatch(guess_.Get(), p, mid_,
+                         {picks_.srv.Get(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                          ground_.srv.Get()},
+                         {guesses_.uav.Get()}, kGuesses / 64);
+                Dispatch(plane_.Get(), p, mid_, {picks_.srv.Get(), guesses_.srv.Get()}, {ground_.uav.Get()}, 1);
+            }
+            p.flags = d ? kBack : 0;
             auto level = [&](int l) { return trusted[std::min(l, top)].srv.Get(); };
+            const Tex* area = level_[0];  // the search is done with it
+            Dispatch(onGround_.Get(), p, mid_,
+                     {pyramid_[d ? cur_ : prev][0].srv.Get(), pyramid_[d ? prev : cur_][0].srv.Get(), raw_[d].srv.Get(),
+                      nullptr, movingTex_[0].srv.Get(), nullptr, nullptr, nullptr, nullptr, nullptr, ground_.srv.Get(), nullptr,
+                      nullptr, overlay_[overlayNow_].srv.Get()},
+                     {area[1].uav.Get()});
+            for (int l = 2; l <= top; ++l)
+                Dispatch(pull_.Get(), p, area[l], {nullptr, nullptr, area[l - 1].srv.Get()}, {area[l].uav.Get()});
             Dispatch(check_.Get(), p, mid_,
                      {pyramid_[d ? cur_ : prev][0].srv.Get(), pyramid_[d ? prev : cur_][0].srv.Get(), raw_[d].srv.Get(),
-                      raw_[d ^ 1].srv.Get(), movingTex_[0].srv.Get(), level(1), level(2), level(3), level(4), level(5)},
-                     {flowTex_[d].uav.Get()});
+                      raw_[d ^ 1].srv.Get(), movingTex_[0].srv.Get(), level(1), level(2), level(3), level(4), level(5), ground_.srv.Get(),
+                      area[std::min(4, top)].srv.Get(), area[std::min(6, top)].srv.Get(), overlay_[overlayNow_].srv.Get()},
+                     {area[1].uav.Get()});
+            // Specks left over from all those decisions.
+            Dispatch(median_.Get(), p, mid_, {nullptr, nullptr, area[1].srv.Get()}, {trusted[1].uav.Get()});
+            Dispatch(median_.Get(), p, mid_, {nullptr, nullptr, trusted[1].srv.Get()}, {flowTex_[d].uav.Get()});
         }
         const UINT zero[4] = {};
-        ctx_->ClearUnorderedAccessViewUint(statsUav_.Get(), zero);
-        Dispatch(cut_.Get(), p, mid_, {nullptr, nullptr, flowTex_[0].srv.Get()}, {statsUav_.Get()});
+        ctx_->ClearUnorderedAccessViewUint(stats_.uav.Get(), zero);
+        Dispatch(cut_.Get(), p, mid_, {nullptr, nullptr, flowTex_[0].srv.Get(), nullptr, movingTex_[0].srv.Get()},
+                 {stats_.uav.Get()});
         hasPrevFlow_ = true;
     }
     flowTimer_.End(ctx_.Get());
@@ -323,13 +376,15 @@ ID3D11ShaderResourceView* FrameGen::Render(float phase) {
              {nullptr, splats_[0].uav.Get(), splats_[1].uav.Get()});
     Dispatch(resolve_.Get(), p, mid_,
              {pyramid_[prev][0].srv.Get(), pyramid_[cur_][0].srv.Get(), flowTex_[0].srv.Get(), flowTex_[1].srv.Get(),
-              splats_[0].srv.Get(), splats_[1].srv.Get()},
+              splats_[0].srv.Get(), splats_[1].srv.Get(), nullptr, nullptr, nullptr, nullptr, ground_.srv.Get(), nullptr,
+              nullptr, overlay_[overlayNow_].srv.Get()},
              {midRaw_.uav.Get()});
     Dispatch(medianMid_.Get(), p, mid_, {nullptr, nullptr, midRaw_.srv.Get()}, {mid_.uav.Get()});
 
     // params_ still holds this phase and grid from the last pass.
-    ID3D11ShaderResourceView* in[4] = {colorSrv_[prev].Get(), colorSrv_[cur_].Get(), mid_.srv.Get(), statsSrv_.Get()};
-    ID3D11ShaderResourceView* none[4] = {};
+    ID3D11ShaderResourceView* in[5] = {colorSrv_[prev].Get(), colorSrv_[cur_].Get(), mid_.srv.Get(), stats_.srv.Get(),
+                                       cover_.srv.Get()};
+    ID3D11ShaderResourceView* none[5] = {};
     const D3D11_VIEWPORT vp = {0, 0, float(w_), float(h_), 0, 1};
     ctx_->OMSetRenderTargets(1, outRtv_.GetAddressOf(), nullptr);
     ctx_->OMSetBlendState(nullptr, nullptr, 0xffffffff);
@@ -341,9 +396,9 @@ ID3D11ShaderResourceView* FrameGen::Render(float phase) {
     ctx_->PSSetShader(warp_.Get(), nullptr, 0);
     ctx_->PSSetConstantBuffers(0, 1, params_.GetAddressOf());
     ctx_->PSSetSamplers(0, 1, linear_.GetAddressOf());
-    ctx_->PSSetShaderResources(0, 4, in);
+    ctx_->PSSetShaderResources(0, 5, in);
     ctx_->Draw(3, 0);
-    ctx_->PSSetShaderResources(0, 4, none);
+    ctx_->PSSetShaderResources(0, 5, none);
     ctx_->OMSetRenderTargets(0, nullptr, nullptr);
     warpTimer_.End(ctx_.Get());
     return outSrv_.Get();

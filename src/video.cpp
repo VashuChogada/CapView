@@ -2,6 +2,7 @@
 #include <mfapi.h>
 #include <mferror.h>
 #include <avrt.h>
+#include <strmif.h>
 #include <algorithm>
 
 std::vector<DeviceInfo> VideoCapture::Enumerate() {
@@ -91,6 +92,53 @@ std::vector<VideoMode> VideoCapture::QualityChoices(const std::vector<VideoMode>
     });
     return out;
 }
+
+// MacroSilicon chips, in most cheap USB cards, "improve" the picture unless told
+// not to: 16% more contrast, 41% more color, slightly darker. That clips clouds
+// and turns colors neon. They also pass HDMI's BT.709 color on inside a JPEG,
+// where it should be BT.601, which shifts reds and greens.
+static bool IsMacroSilicon(const std::wstring& link) {
+    const std::wstring l = Lower(link);
+    return l.find(L"vid_345f") != std::wstring::npos || l.find(L"vid_534d") != std::wstring::npos;
+}
+
+// Sets the card's picture controls to neutral, and back when done so that other
+// apps find it as they expect.
+class NeutralPicture {
+public:
+    NeutralPicture(IMFMediaSource* source, const DeviceInfo& dev) {
+        if (!IsMacroSilicon(dev.id) || FAILED(source->QueryInterface(IID_PPV_ARGS(&amp_)))) return;
+        for (Control& c : controls_) {
+            long lo, hi, step, def, flags, value;
+            if (FAILED(amp_->GetRange(c.id, &lo, &hi, &step, &def, &flags)) ||
+                FAILED(amp_->Get(c.id, &value, &flags)) || value != def || value == c.neutral)
+                continue;  // not at the factory setting: somebody chose it
+            if (SUCCEEDED(amp_->Set(c.id, c.neutral, VideoProcAmp_Flags_Manual))) {
+                c.before = value;
+                c.changed = true;
+                Log(L"video: card's %s %ld -> %ld", c.name, value, c.neutral);
+            }
+        }
+    }
+    ~NeutralPicture() {
+        for (const Control& c : controls_)
+            if (c.changed && FAILED(amp_->Set(c.id, c.before, VideoProcAmp_Flags_Manual)))
+                Log(L"video: couldn't put the card's %s back", c.name);  // unplugged, most likely
+    }
+    NeutralPicture(const NeutralPicture&) = delete;
+    NeutralPicture& operator=(const NeutralPicture&) = delete;
+
+private:
+    struct Control {
+        const wchar_t* name;
+        long id, neutral, before = 0;
+        bool changed = false;
+        Control(const wchar_t* n, long i, long v) : name(n), id(i), neutral(v) {}
+    } controls_[3] = {{L"brightness", VideoProcAmp_Brightness, 0},
+                      {L"contrast", VideoProcAmp_Contrast, 128},
+                      {L"saturation", VideoProcAmp_Saturation, 128}};
+    ComPtr<IAMVideoProcAmp> amp_;
+};
 
 static VideoState Classify(HRESULT hr) {
     if (hr == E_ACCESSDENIED) return VideoState::Blocked;
@@ -245,7 +293,12 @@ HRESULT VideoCapture::OpenAndStream(const DeviceInfo& dev, const std::wstring& m
         std::lock_guard<std::mutex> lock(mutex_);
         source_ = source;
     }
-    hr = (restart_ || stop_) ? S_OK : StreamFrom(source.Get(), dev, modeKey);
+    if (restart_ || stop_) {
+        hr = S_OK;
+    } else {
+        NeutralPicture neutral(source.Get(), dev);
+        hr = StreamFrom(source.Get(), dev, modeKey);
+    }
     {
         std::lock_guard<std::mutex> lock(mutex_);
         source_.Reset();
@@ -304,9 +357,11 @@ HRESULT VideoCapture::StreamFrom(IMFMediaSource* source, const DeviceInfo& dev, 
     Log(L"video: %zu modes, using %s %s", modes.size(), mode.Label().c_str(), mode.Codec().c_str());
 
     ComPtr<IMFAttributes> readerAttr;
-    MFCreateAttributes(&readerAttr, 2);
+    MFCreateAttributes(&readerAttr, 3);
     readerAttr->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
     readerAttr->SetUINT32(MF_LOW_LATENCY, TRUE);
+    // Leaves the card open when the reader goes, so NeutralPicture can still undo its changes.
+    readerAttr->SetUINT32(MF_SOURCE_READER_DISCONNECT_MEDIASOURCE_ON_SHUTDOWN, TRUE);
     ComPtr<IMFSourceReader> reader;
     hr = MFCreateSourceReaderFromMediaSource(source, readerAttr.Get(), &reader);
     if (FAILED(hr)) return hr;
@@ -349,6 +404,7 @@ HRESULT VideoCapture::StreamFrom(IMFMediaSource* source, const DeviceInfo& dev, 
     Frame proto;
     ReadOutputType(reader.Get(), proto);
     proto.mjpegSource = mode.subtype == MFVideoFormat_MJPG;
+    proto.hdMatrix = IsMacroSilicon(dev.id);
     if (mode.Fps() > 1) proto.fps = float(mode.Fps());
     {
         std::lock_guard<std::mutex> lock(mutex_);

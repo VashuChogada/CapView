@@ -23,6 +23,7 @@ public:
     void SetVideoHint(const std::wstring& symlink);  // lets "automatic" pair with the video device
     void SetVolume(float v);
     void SetMute(bool m);
+    void SetDelay(float seconds) { delay_ = seconds; }  // how far the picture trails
     Status GetStatus();
     static std::vector<std::wstring> EnumInputs();
 
@@ -38,7 +39,7 @@ private:
     std::thread thread_;
     HANDLE wake_ = nullptr;
     std::atomic<bool> stop_{false}, restart_{false};
-    std::atomic<float> volume_{1.0f};
+    std::atomic<float> volume_{1.0f}, delay_{0};
     std::atomic<bool> muted_{false}, volumeDirty_{true};
     std::mutex mutex_;
     std::wstring input_, hint_;

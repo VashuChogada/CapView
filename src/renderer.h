@@ -33,6 +33,8 @@ public:
     void SetUi(const UiState& ui);
     void ClearVideo();
     void RequestScreenshot();
+    // Seconds the picture trails because of smooth motion, so sound can wait for it.
+    float PictureDelay() const { return pictureDelay_; }
 
 private:
     // Everything other threads can change; the render thread copies it each pass.
@@ -61,8 +63,10 @@ private:
     void QueueFrame(double time);
     void UpdateSmooth(double now);
     void StopSmooth();
+    void CountSmooth(double now);
     ID3D11ShaderResourceView* SmoothPicture(double now);
     double RefreshPeriod() const;
+    void CheckPace(double now);
     void DrawPass(ID3D11RenderTargetView* rtv, const D3D11_VIEWPORT& vp, ID3D11PixelShader* ps,
                   ID3D11ShaderResourceView* srv0, ID3D11ShaderResourceView* srv1, ID3D11SamplerState* sampler);
     void Draw(float osdAlpha, double now);
@@ -78,12 +82,14 @@ private:
                   D2D1_COLOR_F color);
     void DrawPill(const std::wstring& text, IDWriteTextFormat* fmt, float x, float y, float alpha, bool alignRight);
     void SaveScreenshot();
+    void WriteScreenshot(const std::vector<BYTE>& pixels, UINT w, UINT h, UINT pitch);
     void RecoverDevice();
 
     HWND hwnd_ = nullptr;
-    std::thread thread_;
+    std::thread thread_, screenshotThread_;
     HANDLE wake_ = nullptr;
     std::atomic<bool> stop_{false};
+    std::atomic<float> pictureDelay_{0};
     std::mutex mutex_;
     Shared shared_;
 
@@ -129,6 +135,26 @@ private:
     float sourceFps_ = 0;
     bool pacerStale_ = true;
     double timeA_ = 0, timeB_ = 0, lastFrameTime_ = 0, checkAt_ = 0, refresh_ = 1.0 / 60;
+
+    // With several monitors, Windows may pace us by a faster one than the one
+    // we're on. Then we wait for our own monitor instead.
+    ComPtr<IDXGIOutput> vblank_;
+    bool paceChecked_ = false;
+    UINT paceCount_ = 0;
+    double paceStart_ = 0;
+
+    // What smooth motion did since the last line in the log.
+    struct SmoothStats {
+        double since = 0, lastDraw = 0, rateMin = 1e9, rateMax = 0;
+        UINT drawn = 0;    // refreshes that got a picture
+        UINT missed = 0;   // refreshes that passed without one
+        UINT late = 0;     // drawn, but the next video frame wasn't there in time
+        UINT repeats = 0;  // video frames that repeated the last picture
+        UINT dropped = 0;  // video frames skipped because we fell behind
+    } smoothStats_;
+    UINT missedLately_ = 0;  // same as missed, since the last look at the GPU load
+    int struggles_ = 0;      // how many looks in a row it was too much
+    bool stillPicture_ = false;
 
     ComPtr<ID3D11Device> dev_;
     ComPtr<ID3D11DeviceContext> ctx_;

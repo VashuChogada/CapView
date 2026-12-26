@@ -45,22 +45,27 @@ private:
     bool EnsureTextures(const D3D11_TEXTURE2D_DESC& src);
     bool MakeTex(UINT w, UINT h, DXGI_FORMAT fmt, Tex& out);
     void Dispatch(ID3D11ComputeShader* cs, Params p, const Tex& grid, std::initializer_list<ID3D11ShaderResourceView*> in,
-                  std::initializer_list<ID3D11UnorderedAccessView*> out);
+                  std::initializer_list<ID3D11UnorderedAccessView*> out, UINT groupsX = 0, UINT groupsY = 1);
     void EstimateFlow(int prev, int next);
     void Agree(ID3D11ComputeShader* cs, Params p, const Tex& grid, int level, const Tex& ab, const Tex& ba, int prev,
                int next, std::initializer_list<UINT> strides);
 
-    static constexpr int kMaxLevels = 8, kMaxInputs = 10;
+    static constexpr int kMaxLevels = 8, kMaxInputs = 14;
     ComPtr<ID3D11Device> dev_;
     ComPtr<ID3D11DeviceContext> ctx_;
-    ComPtr<ID3D11ComputeShader> lumaColor_, luma_, detail_, flow_, flowFine_, agree_, agreeFine_, moving_, median_, medianMid_, trust_, pull_, check_, cut_, splat_,
-        resolve_;
+    ComPtr<ID3D11ComputeShader> lumaColor_, luma_, detail_, flow_, flowFine_, agree_, agreeFine_, moving_, makeCover_, median_, medianMid_, trust_, pull_, pick_, guess_, plane_, onGround_,
+        check_, cut_, splat_, resolve_;
     ComPtr<ID3D11VertexShader> vs_;
     ComPtr<ID3D11PixelShader> warp_;
     ComPtr<ID3D11SamplerState> linear_;
-    ComPtr<ID3D11Buffer> params_, stats_;
-    ComPtr<ID3D11UnorderedAccessView> statsUav_;
-    ComPtr<ID3D11ShaderResourceView> statsSrv_;
+    struct Buf {  // raw bytes the shaders pass on
+        ComPtr<ID3D11Buffer> buf;
+        ComPtr<ID3D11ShaderResourceView> srv;
+        ComPtr<ID3D11UnorderedAccessView> uav;
+    };
+    bool MakeBuf(UINT bytes, Buf& out);
+    ComPtr<ID3D11Buffer> params_;
+    Buf stats_, picks_, guesses_, ground_;
 
     UINT w_ = 0, h_ = 0;
     float base_ = 2;  // video pixels per texel of the finest level searched
@@ -69,12 +74,15 @@ private:
     ComPtr<ID3D11Texture2D> color_[2], out_;
     ComPtr<ID3D11ShaderResourceView> colorSrv_[2], outSrv_;
     ComPtr<ID3D11RenderTargetView> outRtv_;
+    Tex overlay_[2];                                  // how surely something is HUD: now and before
+    Tex cover_;                                       // the same, prepared for drawing
     Tex movingTex_[kMaxLevels];                       // how much changed between the frames, per level
     Tex lumaTex_[kMaxLevels];                         // scratch while building the pyramid
     Tex pyramid_[2][kMaxLevels];                      // what gets matched: [frame][level], level 0 = video / base_
     Tex level_[2][kMaxLevels], temp_[2][kMaxLevels];  // motion per [direction][level], and scratch
     Tex raw_[2], flowTex_[2], mid_, midRaw_, splats_[2];       // direction 0 = older to newer, 1 = back
     int cur_ = 0, frames_ = 0;
+    int overlayNow_ = 0;
     bool fast_ = false, builtFast_ = false, hasPrevFlow_ = false;
     GpuTimer flowTimer_, warpTimer_;
 };

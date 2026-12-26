@@ -3,6 +3,7 @@
 #include <ksmedia.h>
 #include <avrt.h>
 #include <algorithm>
+#include <cmath>
 
 static const PROPERTYKEY kFriendlyName = {
     {0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}}, 14};
@@ -14,6 +15,9 @@ static const PROPERTYKEY kContainerId = {
 static const UINT32 kCushionMs = 15;
 // ...and if clock drift piles up more than cushion + this, we skip ahead.
 static const UINT32 kDriftMs = 30;
+// Smooth motion delays the picture; sound follows once that has settled this
+// long, by playing up to 1/kStretch slower or faster so nobody hears it happen.
+static const UINT32 kSettleMs = 1500, kStretch = 80, kMaxDelayMs = 80;
 
 namespace {
 
@@ -149,6 +153,21 @@ void ApplyGain(BYTE* p, size_t bytes, SampleType type, float gain) {
             break;
         }
         default: break;
+    }
+}
+
+// Plays `in` frames as `out` frames. last holds the frame before them, so one
+// packet runs smoothly into the next.
+void Stretch(const float* src, UINT32 in, float* dst, UINT32 out, UINT32 channels, std::vector<float>& last) {
+    for (UINT32 i = 0; i < out; ++i) {
+        const double at = double(i + 1) * in / out - 1;
+        const int a = int(std::floor(at));
+        const float f = float(at - a);
+        for (UINT32 c = 0; c < channels; ++c) {
+            const float x = a < 0 ? last[c] : src[a * channels + c];
+            const float y = src[std::min<UINT32>(a + 1, in - 1) * channels + c];
+            dst[i * channels + c] = x + (y - x) * f;
+        }
     }
 }
 
@@ -341,7 +360,7 @@ HRESULT AudioBridge::Stream(IMMDevice* in, IMMDevice* out) {
     if (SUCCEEDED(hr))
         hr = renClient->Initialize(AUDCLNT_SHAREMODE_SHARED,
                                    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                                   100 * 10000 /* 100 ms capacity; we keep it mostly empty */, 0, rfmt, nullptr);
+                                   200 * 10000 /* 200 ms capacity; we keep it mostly empty */, 0, rfmt, nullptr);
     if (SUCCEEDED(hr)) hr = renClient->GetBufferSize(&bufferFrames);
     if (SUCCEEDED(hr)) hr = renClient->GetService(IID_PPV_ARGS(&render));
     if (SUCCEEDED(hr)) renClient->GetService(IID_PPV_ARGS(&volume));
@@ -352,12 +371,15 @@ HRESULT AudioBridge::Stream(IMMDevice* in, IMMDevice* out) {
 
     Log(L"audio: \"%s\" (%s) -> \"%s\"", inName.c_str(), Describe(fmt).c_str(), outName.c_str());
     const UINT32 cushion = rate * kCushionMs / 1000;
-    const UINT32 maxFill = cushion + rate * kDriftMs / 1000;
+    const UINT32 drift = rate * kDriftMs / 1000;
     const SampleType sampleType = SampleTypeOf(rfmt);
     if (sampleType == SampleType::Unknown) Log(L"audio: unknown sample format, volume boost above 100%% disabled");
     volumeDirty_ = true;
     bool renderStarted = false;
     UINT64 underruns = 0, skips = 0;
+    UINT32 delay = 0, wantedDelay = 0;  // extra frames queued so that sound waits for the picture
+    ULONGLONG wantedSince = 0;
+    std::vector<float> last(rfmt->nChannels, 0.0f), stretched;
     float gain = 1.0f;  // software boost on top of the session volume, which tops out at 1.0
 
     auto writeFrames = [&](const BYTE* src, UINT32 frames) -> HRESULT {
@@ -371,16 +393,49 @@ HRESULT AudioBridge::Stream(IMMDevice* in, IMMDevice* out) {
         return render->ReleaseBuffer(frames, src ? 0 : AUDCLNT_BUFFERFLAGS_SILENT);
     };
 
+    // Moves `delay` a little toward what the picture needs. May replace the data.
+    auto followPicture = [&](const BYTE*& data, UINT32& frames) {
+        const UINT32 now = UINT32(std::min(delay_ * 1000.0f, float(kMaxDelayMs)) * rate / 1000);
+        if (UINT32(std::abs(int(now) - int(wantedDelay))) > rate * 3 / 1000) {
+            wantedDelay = now;
+            wantedSince = GetTickCount64();
+        }
+        if (wantedDelay != delay && GetTickCount64() - wantedSince >= kSettleMs && frames > kStretch) {
+            const int most = int(frames / kStretch), step = std::clamp(int(wantedDelay) - int(delay), -most, most);
+            const UINT32 out = frames + step;
+            if (data && sampleType == SampleType::Float32) {
+                stretched.resize(size_t(out) * rfmt->nChannels);
+                const float* src = reinterpret_cast<const float*>(data);
+                Stretch(src, frames, stretched.data(), out, rfmt->nChannels, last);
+                last.assign(src + size_t(frames - 1) * rfmt->nChannels, src + size_t(frames) * rfmt->nChannels);
+                data = reinterpret_cast<const BYTE*>(stretched.data());
+                frames = out;
+                delay += step;
+            } else if (!data) {  // silence
+                frames = out;
+                delay += step;
+            }
+            if (delay == wantedDelay) Log(L"audio: delayed by %u ms to match the picture", delay * 1000 / rate);
+            return;
+        }
+        if (data && sampleType == SampleType::Float32 && frames) {
+            const float* src = reinterpret_cast<const float*>(data);
+            last.assign(src + size_t(frames - 1) * rfmt->nChannels, src + size_t(frames) * rfmt->nChannels);
+        }
+    };
+
     auto push = [&](const BYTE* data, UINT32 frames) -> HRESULT {
+        followPicture(data, frames);
+        const UINT32 level = cushion + delay, maxFill = level + drift;
         UINT32 pad = 0;
         HRESULT h = renClient->GetCurrentPadding(&pad);
         if (FAILED(h)) return h;
         if (pad == 0) {  // start, or the output ran dry
             if (renderStarted) ++underruns;
-            if (FAILED(h = writeFrames(nullptr, cushion))) return h;
-            pad = cushion;
-        } else if (pad + frames > maxFill) {  // input clock running fast: drop to cushion
-            UINT32 drop = std::min(frames, pad - std::min(pad, cushion));
+            if (FAILED(h = writeFrames(nullptr, level))) return h;
+            pad = level;
+        } else if (pad + frames > maxFill) {  // input clock running fast: drop to the usual level
+            UINT32 drop = std::min(frames, pad - std::min(pad, level));
             if (data) data += size_t(drop) * block;
             frames -= drop;
             ++skips;
