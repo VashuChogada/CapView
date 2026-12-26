@@ -764,16 +764,13 @@ double Renderer::RefreshPeriod() const {
     return 1.0 / 60;
 }
 
-// Once smooth motion has run for a second: are we really getting a turn for
-// every refresh of our own monitor?
-void Renderer::CheckPace(double now) {
-    if (paceChecked_) return;
-    if (!paceCount_++) paceStart_ = now;
-    if (now - paceStart_ < 1) return;
-    paceChecked_ = true;
-    const double wanted = 1 / (refresh_ * refreshDivider_), got = (paceCount_ - 1) / (now - paceStart_);
-    if (std::abs(got / wanted - 1) < 0.04) return;
-    const HMONITOR monitor = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+// Finds the monitor the window is on, to wait for its refreshes ourselves.
+// Letting Windows pace us isn't reliable: with several monitors it may go by a
+// faster one, and it can let dozens of pictures pile up (a quarter of a second)
+// before showing them in bursts.
+void Renderer::FollowMonitor() {
+    vblank_.Reset();
+    shortWaits_ = 0;
     ComPtr<IDXGIFactory1> factory;
     ComPtr<IDXGIAdapter1> adapter;
     if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return;
@@ -781,15 +778,25 @@ void Renderer::CheckPace(double now) {
         ComPtr<IDXGIOutput> output;
         for (UINT o = 0; adapter->EnumOutputs(o, output.ReleaseAndGetAddressOf()) == S_OK; ++o) {
             DXGI_OUTPUT_DESC d{};
-            if (SUCCEEDED(output->GetDesc(&d)) && d.Monitor == monitor) {
+            if (SUCCEEDED(output->GetDesc(&d)) && d.Monitor == monitor_) {
                 vblank_ = output;
                 break;
             }
         }
     }
-    Log(L"smooth: Windows paces us at %.0f fps on a %.0f Hz monitor, %s", got, wanted,
-        vblank_ ? L"following the monitor instead" : L"and the monitor can't be followed");
-    if (vblank_) pacer_.ResetOutput(1 / wanted);
+    if (!vblank_) Log(L"smooth: this monitor can't be followed, leaving the pace to Windows");
+}
+
+// Waits until it's time to draw the next picture.
+void Renderer::WaitForRefresh() {
+    WaitForSingleObject(swapReady_, 100);
+    if (!vblank_) return;
+    const double before = Now();
+    for (UINT i = 0; vblank_ && i < refreshDivider_; ++i)
+        if (FAILED(vblank_->WaitForVBlank())) vblank_.Reset();
+    // A monitor that's asleep may not make us wait at all.
+    shortWaits_ = Now() - before < 0.0002 ? shortWaits_ + 1 : 0;
+    if (shortWaits_ > 5) Sleep(DWORD(refresh_ * refreshDivider_ * 1000));
 }
 
 void Renderer::TakeFrame(const Frame& f, double now) {
@@ -862,8 +869,6 @@ void Renderer::StopSmooth() {
     smoothStats_ = SmoothStats();
     pictureDelay_ = 0;
     vblank_.Reset();
-    paceChecked_ = false;
-    paceCount_ = 0;
     gen_.Reset();
     queue_.clear();
 }
@@ -887,8 +892,10 @@ void Renderer::UpdateSmooth(double now) {
     if (now >= checkAt_) {
         checkAt_ = now + 2;
         const double refresh = RefreshPeriod();  // the window may have moved to another monitor
-        if (refresh != refresh_) {
+        const HMONITOR monitor = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+        if (refresh != refresh_ || monitor != monitor_) {
             refresh_ = refresh;
+            monitor_ = monitor;
             StopSmooth();
         }
         // Too much work for this GPU? Step down until it fits.
@@ -918,6 +925,7 @@ void Renderer::UpdateSmooth(double now) {
                       pacer_.ContentPeriod() > out * 1.2;
     if (want && !smoothActive_) {
         smoothActive_ = true;
+        FollowMonitor();
         pacer_.ResetOutput(out);
         Log(L"smooth: on, %.0f fps game -> %.0f fps", 1 / pacer_.ContentPeriod(), 1 / out);
     } else if (!want && smoothActive_) {
@@ -1190,9 +1198,7 @@ void Renderer::Run() {
         const float barTarget = cur_.ui.barVisible ? 1.0f : 0.0f;
         const bool animating = cur_.osdUntil || barAlpha_ != barTarget;
         if (smoothActive_) {  // next monitor refresh
-            WaitForSingleObject(swapReady_, 100);
-            for (UINT i = 0; vblank_ && i < refreshDivider_; ++i)
-                if (FAILED(vblank_->WaitForVBlank())) vblank_.Reset();
+            WaitForRefresh();
         } else {
             WaitForSingleObject(wake_, animating ? 15 : INFINITE);
         }
@@ -1238,7 +1244,6 @@ void Renderer::Run() {
         if (hasVideo_) UpdatePicture(precise, false);
         UpdateSmooth(precise);
         Draw(osdAlpha, precise);
-        if (smoothActive_) CheckPace(precise);
         if (cur_.screenshot) SaveScreenshot();
     }
 
