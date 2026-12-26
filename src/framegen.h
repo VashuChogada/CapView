@@ -58,7 +58,7 @@ private:
     ComPtr<ID3D11Device> dev_;
     ComPtr<ID3D11DeviceContext> ctx_;
     ComPtr<ID3D11ComputeShader> lumaColor_, luma_, detail_, makeTint_, flow_, flowFine_, agree_, agreeFine_, moving_, findBroken_, settle_, makeCover_, median_, medianMid_, trust_, pull_, pick_, guess_, plane_, onGround_,
-        check_, cut_, splat_, resolve_, makeLook_, leanFirst_, lean_, leanLast_;
+        count_, findMenu_, makeBlocks_, findLines_, makeLayers_, findWindow_, makeBars_, choose_, smooth_, check_, cut_, splat_, resolve_, makeLook_, leanFirst_, lean_, leanLast_;
     ComPtr<ID3D11VertexShader> vs_;
     ComPtr<ID3D11PixelShader> warp_, blend_;
     ComPtr<ID3D11Buffer> weights_[kMaxLeanLayers];  // of the small network that picks between the frames
@@ -70,7 +70,7 @@ private:
     };
     bool MakeBuf(UINT bytes, Buf& out);
     ComPtr<ID3D11Buffer> params_;
-    Buf stats_, picks_, guesses_, ground_;
+    Buf stats_, picks_, guesses_, ground_, counts_, window_;  // ground_ also holds what CSMenu found
 
     UINT w_ = 0, h_ = 0;
     float base_ = 2;  // video pixels per texel of the finest level searched
@@ -84,6 +84,7 @@ private:
     ComPtr<ID3D11RenderTargetView> pairRtv_[2];
     Tex look_[4], feature_[2][2], leanMap_;  // what the network sees, what it works with, and its answer
     Tex overlay_[2];                                  // how surely something is HUD: now and before
+    Tex blocks_[3], layers_[3], chosen_[2];           // what slides where, in a menu
     Tex overlayRaw_, broken_;                         // the same before a second look, and where it moved after all
     Tex cover_;                                       // the same, prepared for drawing
     Tex tint_[2];                                     // color without brightness, per frame, with mips
@@ -94,6 +95,11 @@ private:
     Tex raw_[2], flowTex_[2], mid_, midRaw_, splats_[2];       // direction 0 = older to newer, 1 = back
     int cur_ = 0, frames_ = 0;
     int overlayNow_ = 0;
+    ComPtr<ID3D11Buffer> asked_[4];  // could this be a menu? Read back a few frames later, without waiting
+    bool pending_[4] = {};
+    int askNow_ = 0, menuFor_ = 0;   // how many more frames to be ready for one
+    bool menu_ = false;              // the layers are there for these two frames
+    void LookForMenu();
     bool fast_ = false, builtFast_ = false, hasPrevFlow_ = false;
     GpuTimer flowTimer_, warpTimer_;
 };

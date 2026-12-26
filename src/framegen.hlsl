@@ -31,6 +31,7 @@ cbuffer Params : register(b0) {
 #define F_WIDE 8u      // search wide where nothing else fits
 #define F_FAST 16u     // cheaper final image
 #define F_BACK 32u     // working from frame B to frame A
+#define F_MENU 64u     // the layers of a menu are there
 
 // Tuned on game footage with every other frame hidden and compared afterwards.
 // Lengths are for 1080p and scale with the picture.
@@ -59,6 +60,14 @@ static const float kLasting = 9;        // frames after which an overlay is one 
 static const float2 kDiffer = float2(0.04, 0.1);   // when the frames show different things: from, surely
 static const float kBehind = 0.06, kInFront = 16;  // cost of drawing what's behind, and how differently things in front move
 static const float kDistinct = 0.02;   // how much better unshared motion must fit to be kept
+static const float kAstray = 1.5;      // replaced at once: this much more can't be followed than can...
+static const float kAstrayShare = 0.15;  // ...and it's at least this part of the area
+static const float kNoMatch = 0.03;    // a match this bad: it isn't there in the other frame
+static const float kMenuStill = 0.25;  // a menu: at least this much of the picture stands perfectly still...
+static const float kSlides = 0.7;      // ...and this much of what moves goes one way, straight...
+static const float kReplaced = 0.45;   // ...or this much of what changes can't be followed
+static const float2 kHoldsUp = float2(0.35, 0.66);  // part of the block that must be seen sliding, when it goes on
+                                                    // calmly and when it leaps; else it's shown as it is
 
 SamplerState linearClamp : register(s0);
 
@@ -431,6 +440,8 @@ void Prepare(int2 p) {
 Texture2D<float4> flowFwd : register(t2);   // from the frame being processed
 Texture2D<float4> flowBack : register(t3);  // from the other frame
 
+Texture2D<float4> flowPast : register(t5);  // what CSCheck made of the last pair
+
 float Mismatch(int2 p) {
     float2 mv = flowFwd.Load(int3(p, 0)).xy;
     float2 uv = ((p + 0.5) * cell + mv) / videoSize;
@@ -442,6 +453,8 @@ float Mismatch(int2 p) {
 // Keeps only motion that can be trusted: the same there and back, and shared by
 // most of the surroundings. Blurry ground and flat areas are full of lucky
 // matches that pass the first test alone. w = 1 where trusted (xy scaled by it).
+// z, for Replaced: what changed without a motion to trust counts for a spot being
+// replaced at once (unless it was moving already), what can be followed against.
 [numthreads(8, 8, 1)] void CSTrust(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= uint2(gridSize))) return;
     int2 p = int2(id.xy), maxC = int2(gridSize) - 1;
@@ -449,7 +462,15 @@ float Mismatch(int2 p) {
     float tol = 1.5 * videoSize.y / 1080 + 0.12 * length(mv), backing = 0;
     [unroll] for (int i = 0; i < 8; ++i)
         backing += length(flowFwd.Load(int3(clamp(p + kDir8[i] * 2, int2(0, 0), maxC), 0)).xy - mv) < tol;
-    flowOut[p] = Mismatch(p) < kMismatch && backing >= kBacking ? float4(mv, 0, 1) : 0;
+    // Right at the edge a match may just be the smeared border.
+    const float unit = videoSize.y / 1080;
+    const float2 to = (p + 0.5) * cell + mv, room = min(to, videoSize - to);
+    const bool atEdge = min(room.x, room.y) < 8 * unit && length(mv) > 3 * unit;
+    const bool known = Mismatch(p) < kMismatch && backing >= kBacking && !atEdge;
+    const bool changes = movingMask.SampleLevel(linearClamp, (p + 0.5) / gridSize, 0) > 0.3;
+    const float4 last = flowPast.Load(int3(p, 0));
+    const bool stood = length(last.xy) < 3 * unit && last.w > -0.5;
+    flowOut[p] = float4(known ? mv : 0, !changes ? 0.0 : known ? -kAstray : stood ? 1.0 : -1.0, known);
 }
 
 // Averages trusted motion into ever coarser levels, to fill large holes from.
@@ -707,15 +728,325 @@ bool OnGround(int2 p) { return OnGroundAt((p + 0.5) * cell); }
     flowOut[p] = float4(yes, 1, yes ? matchSrc.SampleLevel(linearClamp, (p + 0.5) / gridSize, 0).y : 0, 0);
 }
 
+// ---------------------------------------------------------------- menus
+
+// In a menu one block slides, straight and all together, while the rest stands
+// still; or something is replaced at once. Taking for every spot what seems to fit
+// best gets that wrong: rows of a list look alike, and what's new has no match at
+// all, only luck. So first find out what the whole picture does.
+#define BINS 512  // for each direction, of 4 pixels (at 1080p), standing still in the middle
+RWByteAddressBuffer countsOut : register(u0);  // cells: still, changing, lost, moving; then for every bin how many, and the sum of their motion
+ByteAddressBuffer counts : register(t0);
+
+[numthreads(8, 8, 1)] void CSCount(uint3 id : SV_DispatchThreadID) {
+    if (any(id.xy >= uint2(gridSize))) return;
+    float changes = movingMask.SampleLevel(linearClamp, (id.xy + 0.5) / gridSize, 0);
+    if (changes == 0) countsOut.InterlockedAdd(0, 1);
+    if (changes <= 0.3) return;
+    countsOut.InterlockedAdd(4, 1);
+    float4 f = flowFwd.Load(int3(id.xy, 0));
+    if (f.w < 0.5) {
+        countsOut.InterlockedAdd(8, 1);
+        return;
+    }
+    float2 mv = f.xy * 1080 / videoSize.y, far = abs(mv);
+    if (max(far.x, far.y) < 2) return;
+    countsOut.InterlockedAdd(12, 1);
+    if (min(far.x, far.y) > 1 + 0.03 * max(far.x, far.y)) return;
+    bool down = far.y > far.x;
+    float way = down ? mv.y : mv.x;
+    int bin = clamp(int(floor(way / 4)) + BINS / 2, 1, BINS - 2) + (down ? BINS : 0);
+    countsOut.InterlockedAdd(16 + bin * 8, 1);
+    countsOut.InterlockedAdd(20 + bin * 8, asuint(int(round(way * 16))));
+}
+
+// Goes behind the ground's motion. What it is, and how the block slides from A to B.
+#define NO_MENU 0u
+#define SLIDES 1u
+#define REPLACED 2u
+[numthreads(1, 1, 1)] void CSMenu() {
+    float all = gridSize.x * gridSize.y;
+    const float4 n = counts.Load4(0);
+    uint most = 0;
+    float way = 0;
+    bool down = false;
+    uint4 ways = 0;  // left, right, up, down
+    [loop] for (uint bin = 1; bin < BINS * 2 - 1; ++bin) {
+        uint2 a = counts.Load2(8 + bin * 8), b = counts.Load2(16 + bin * 8), c = counts.Load2(24 + bin * 8);
+        uint many = a.x + b.x + c.x;
+        const int side = int(bin % BINS) - BINS / 2;
+        if (side < -1 || side > 0) ways += b.x * (bin >= BINS ? uint4(0, 0, side < 0, side > 0) : uint4(side < 0, side > 0, 0, 0));
+        if (many > most) {
+            most = many;
+            way = asint(a.y + b.y + c.y) / 16.0 / many;
+            down = bin >= BINS;
+        }
+    }
+    // From the last pair: how much changed, how often in a row something was replaced,
+    // and for how long this still counts as a menu.
+    const uint3 past = planeOut.Load3(100);
+    // A slow pan over a still sky slides as well, but no camera leaps like a list does
+    // while so much of the picture doesn't change at all. Only then is it surely a menu.
+    const uint sure = planeOut.Load(132);
+    uint kind = NO_MENU;
+    if (n.x > kMenuStill * all) {
+        if (most > kSlides * n.w && abs(way) > (sure > 0 ? 2 : 6) && most > 0.002 * all) kind = SLIDES;
+        else if (n.y > 0.2 * all) {
+            // Rows found moving both ways at once: it went further than it looks, and
+            // they were taken for one another.
+            const bool torn = max(min(ways.x, ways.y), min(ways.z, ways.w)) > 0.15 * n.w && max(ways.x + ways.y, ways.z + ways.w) > 0.6 * n.w;
+            // An explosion can't be followed either, but goes on for longer. So only
+            // for a moment, or while there was a menu just now.
+            const bool sudden = n.y > 2 * past.x || past.y > 0;
+            if ((torn || n.z > kReplaced * n.y) && (past.z > 0 || (sudden && past.y < 3))) kind = REPLACED;
+        }
+    }
+    planeOut.Store(80, kind);
+    // A leap across the screen, or back and forth, needs more proof.
+    const float2 slide = kind == SLIDES ? down ? float2(0, way) : float2(way, 0) : 0, last = asfloat(planeOut.Load2(116));
+    const float2 far = float2(length(slide), length(last));
+    const bool leaps = far.y > 0 && (dot(slide, last) <= 0 || max(far.x, far.y) > 2.5 * min(far.x, far.y) + 20);
+    // Another menu, or the other way: what CSWindow gathered doesn't count any more.
+    if (kind == SLIDES && (past.z == 0 || down != (planeOut.Load(128) != 0))) planeOut.Store2(124, uint2(planeOut.Load(124) + 1, down));
+    // Going on as it did hardly needs any. (Rows can look alike, so where they went
+    // is anyone's guess otherwise.)
+    const bool goesOn = dot(slide, last) > 0 && far.x > 0.6 * far.y && far.x < 1.25 * far.y;
+    planeOut.Store(112, asuint(goesOn ? kHoldsUp.x : leaps ? kHoldsUp.y : lerp(kHoldsUp.x, kHoldsUp.y, saturate((far.x - 80) / 100))));
+    if (kind != REPLACED) planeOut.Store2(116, asuint(slide));
+    planeOut.Store4(84, uint4(asuint(slide * videoSize.y / 1080), 0, 0));
+    planeOut.Store(136, n.x > kMenuStill * all);  // read back by FrameGen::LookForMenu
+    planeOut.Store(132, kind == SLIDES && abs(way) > 25 ? 240 : max(sure, 1) - 1);
+    planeOut.Store3(100, uint3(n.y, kind == REPLACED ? past.y + 1 : 0, kind == SLIDES && abs(way) > 12 ? 120 : max(past.z, 1) - 1));
+}
+
+float2 Slide() { return asfloat(plane.Load2(84)) * (flags & F_BACK ? -1 : 1); }
+
+// Per block of 16x16 cells. x: how much changes, y: of that lost, z: sliding along.
+RWTexture2D<float4> blocksOut : register(u0);
+
+[numthreads(8, 8, 1)] void CSBlocks(uint3 id : SV_DispatchThreadID) {
+    if (any(id.xy >= uint2(gridSize)) || plane.Load(80) != SLIDES) return;
+    const float2 slide = Slide();
+    float3 sum = 0;
+    [loop] for (int i = 0; i < 256; ++i) {
+        int2 p = int2(id.xy) * 16 + int2(i & 15, i >> 4);
+        if (movingMask.Load(int3(p * 2, 0)) < 0.3) continue;
+        float4 f = flowFwd.Load(int3(p, 0));
+        sum += float3(1, f.w < 0.5, f.w > 0.5 && length(f.xy - slide) < 4 * videoSize.y / 1080);
+    }
+    blocksOut[id.xy] = float4(sum / 256, 0);
+}
+
+// What slides does so in whole lines, from where it comes into sight to where it
+// goes out of it, even if only part of it was recognised. Sets w for those blocks.
+Texture2D<float4> blocksIn : register(t0);
+RWByteAddressBuffer totalsOut : register(u1);  // = plane, from byte 92: seen sliding, and how much there is
+
+[numthreads(1, 1, 1)] void CSLines(uint3 id : SV_DispatchThreadID) {
+    if (totalsOut.Load(80) != SLIDES) return;
+    const float2 slide = asfloat(totalsOut.Load2(84)) * (flags & F_BACK ? -1 : 1);
+    const bool down = slide.x == 0;
+    const int count = int(down ? gridSize.y : gridSize.x);
+    if (int(id.x) >= int(down ? gridSize.x : gridSize.y)) return;
+    const float far = dot(slide, 1) / cell / 16;  // in blocks
+    int from = 0;
+    [loop] while (from < count) {
+        int to = from;
+        [loop] while (to < count) {
+            float4 b = blocksIn.Load(int3(down ? int2(id.x, to) : int2(to, id.x), 0));
+            if (b.x < 0.04 && blocksIn.Load(int3(down ? int2(id.x, to + 1) : int2(to + 1, id.x), 0)).x < 0.04) break;
+            ++to;
+        }
+        const int reach = int(ceil(abs(far))) + 1;  // no further from where it was seen than it slides
+        float2 total = 0;
+        [loop] for (int i = from; i < to; ++i) {
+            const int2 at = down ? int2(id.x, i) : int2(i, id.x);
+            const float4 b = blocksIn.Load(int3(at, 0));
+            bool slides = false;
+            [loop] for (int k = max(from, i - reach); k <= min(to - 1, i + reach) && !slides; ++k) {
+                [unroll] for (int side = -1; side <= 1; ++side) {  // a line with little in it goes by the ones beside it
+                    const float4 near = blocksIn.Load(int3(down ? int2(int(id.x) + side, k) : int2(k, int(id.x) + side), 0));
+                    slides = slides || (near.z > 0.25 * near.x && near.x > 0.04);
+                }
+            }
+            blocksOut[at] = float4(b.xyz, slides);
+            if (slides && i + 0.5 + far > from && i + 0.5 + far < to) total += float2(b.z, b.x);  // the rest goes out of sight
+        }
+        if (!(flags & F_BACK)) {
+            totalsOut.InterlockedAdd(92, uint(total.x * 256));
+            totalsOut.InterlockedAdd(96, uint(total.y * 256));
+        }
+        from = to + 1;
+    }
+}
+
+// What a menu is made of, twice as fine as the cells. x: only makes sense sliding,
+// seen from A, y: from B, z: how much changed on the spot, w: may be part of what
+// slides (if it's new, or goes out of sight), so doesn't stand still.
+Texture2D<float2> frameA : register(t0);
+Texture2D<float2> frameB : register(t1);
+Texture2D<float4> linesA : register(t2);  // CSLines from either side
+Texture2D<float4> linesB : register(t3);
+RWTexture2D<float4> layersOut : register(u0);
+RWTexture2D<float4> placesOut : register(u1);  // x: within the window it's seen through, y: detail that stands still, like a title, z: near what slides, w: how much detail
+RWByteAddressBuffer windowOut : register(u0);
+ByteAddressBuffer window : register(t4);  // for every line along the slide: from, to, and for which menu
+Texture2D<float4> layersIn : register(t0);
+
+[numthreads(8, 8, 1)] void CSLayers(uint3 id : SV_DispatchThreadID) {
+    if (any(id.xy >= uint2(gridSize)) || plane.Load(80) != SLIDES || plane.Load(132) == 0) return;
+    const float2 uv = (id.xy + 0.5) / gridSize, move = asfloat(plane.Load2(84)) / videoSize;
+    float change = 0, fromA = 0, fromB = 0, lo = 1, hi = 0;
+    float4 fine = 0;  // the same for the fine detail alone, whatever lies below: change, from A, from B, how much
+    [unroll] for (int k = 0; k < 9; ++k) {
+        const float2 q = uv + (int2(k % 3, k / 3) - 1) / gridSize;
+        const float2 a = frameA.SampleLevel(linearClamp, q, 0), b = frameB.SampleLevel(linearClamp, q, 0);
+        const float2 ahead = frameB.SampleLevel(linearClamp, q + move, 0), behind = frameA.SampleLevel(linearClamp, q - move, 0);
+        change += abs(a.y - b.y) / 9;
+        fromA += abs(a.y - ahead.y) / 9;
+        fromB += abs(b.y - behind.y) / 9;
+        lo = min(lo, a.y);
+        hi = max(hi, a.y);
+        fine += float4(abs(a.x - b.x), abs(a.x - ahead.x), abs(b.x - behind.x), abs(a.x) + abs(b.x)) / 9;
+    }
+    const float2 tint = tintSrc.SampleLevel(linearClamp, uv, 0), other = tintDst.SampleLevel(linearClamp, uv, 0);
+    change += 0.3 * dot(abs(tint - other), 1);
+    fromA += 0.3 * dot(abs(tint - tintDst.SampleLevel(linearClamp, uv + move, 0)), 1);
+    fromB += 0.3 * dot(abs(other - tintSrc.SampleLevel(linearClamp, uv - move, 0)), 1);
+    float2 size;
+    linesA.GetDimensions(size.x, size.y);
+    const float2 block = (id.xy + 0.5) / 32 / size;
+    float slides = 0;
+    [unroll] for (int n = 4; n < 8; ++n)
+        slides = max(slides, max(linesA.SampleLevel(linearClamp, block + kDir8[n] * 0.75 / size, 0).w, linesB.SampleLevel(linearClamp, block + kDir8[n] * 0.75 / size, 0).w));
+    const bool stands = change < 0.35 * min(fromA, fromB) + 0.006;
+    layersOut[id.xy] = float4(fromA < 0.6 * change - 0.001, fromB < 0.6 * change - 0.001, saturate(change * 4), slides > 0.4 && !stands);
+    const bool down = move.x == 0;
+    const int at = int(down ? id.y : id.x), line_ = int(down ? id.x : id.y), last = int(down ? gridSize.x : gridSize.y) - 1;
+    int from = 1 << 20, to = -1;
+    [loop] for (int i = -12; i <= 12; i += 3) {
+        const int3 w = asint(window.Load3(clamp(line_ + i, 0, last) * 12));
+        if (uint(w.z) != plane.Load(124)) continue;
+        from = min(from, w.x);
+        to = max(to, w.y);
+    }
+    const bool ahead = all(uv + move > 0 && uv + move < 1), behind = all(uv - move > 0 && uv - move < 1);
+    const float slid = min(ahead ? fine.y : 1, behind ? fine.z : 1);  // (out of sight: can't tell, so only if it's plain to see)
+    const bool stays = fine.w > 0.015 && fine.x < 0.25 * fine.w && fine.x < 0.5 * (ahead || behind ? slid : 0) ;
+    placesOut[id.xy] = float4(at >= from && at <= to, stays, saturate(slides * 4 - 1), hi - lo);
+}
+
+// What stands still, made ready for drawing. x: a title is here or right beside, y: is
+// here, or it's enclosed by one, like the inside of a line, z: a whole bar with a
+// pattern, that one may see through, w: the window.
+Texture2D<float4> placesIn : register(t0);
+
+[numthreads(8, 8, 1)] void CSBars(uint3 id : SV_DispatchThreadID) {
+    if (any(id.xy >= uint2(gridSize)) || plane.Load(80) != SLIDES || plane.Load(132) == 0) return;
+    const int2 p = int2(id.xy), last = int2(gridSize) - 1;
+    const float4 own = placesIn.Load(int3(p, 0));
+    float beside = own.y, inside = own.y, share = 0;
+    int i;
+    [unroll] for (i = 0; i < 8; ++i) beside = max(beside, placesIn.Load(int3(clamp(p + kDir8[i] * 2, int2(0, 0), last), 0)).y);
+    [unroll] for (i = 0; i < 8; i += 2)
+        inside = max(inside, min(placesIn.Load(int3(clamp(p + kDir8[i] * 2, int2(0, 0), last), 0)).y, placesIn.Load(int3(clamp(p - kDir8[i] * 2, int2(0, 0), last), 0)).y));
+    [loop] for (i = 0; i < 49; ++i) share += placesIn.Load(int3(clamp(p + (int2(i % 7, i / 7) - 3) * 3, int2(0, 0), last), 0)).y / 49;
+    layersOut[id.xy] = float4(beside, inside, smoothstep(0.25, 0.4, share), own.x);
+}
+
+// The window through which the block is seen: on every line along its way, from
+// where to where anything was seen sliding, ever since this menu began to.
+[numthreads(1, 1, 1)] void CSWindow(uint3 id : SV_DispatchThreadID) {
+    if (plane.Load(80) != SLIDES || plane.Load(132) == 0) return;
+    const bool down = plane.Load(84) == 0;
+    const int line_ = int(id.x + id.y * 60), count = int(down ? gridSize.y : gridSize.x);
+    if (line_ >= int(down ? gridSize.x : gridSize.y)) return;
+    int from = 1 << 20, to = -1;
+    [loop] for (int i = 0; i < count; ++i) {
+        const float4 l = layersIn.Load(int3(down ? int2(line_, i) : int2(i, line_), 0));
+        if (max(l.x, l.y) < 0.5) continue;
+        from = min(from, i);
+        to = max(to, i);
+    }
+    const uint which = plane.Load(124);
+    const int3 past = asint(windowOut.Load3(line_ * 12));
+    if (uint(past.z) == which) {
+        from = min(from, past.x);
+        to = max(to, past.y);
+    }
+    windowOut.Store3(line_ * 12, uint3(asuint(from), asuint(to), which));
+}
+
 // ---------------------------------------------------------------- filling in
 
-Texture2D<float4> trusted[5] : register(t5);  // [0] at grid size, then halving
+Texture2D<float4> trusted[4] : register(t5);  // [0] at grid size, the others 4, 8 and 16 times coarser
+Texture2D<float4> blocks : register(t9);      // CSBlocks
 Texture2D<float4> groundNear : register(t11);  // CSGround averaged over about 60 pixels...
 Texture2D<float4> groundWide : register(t12);  // ...and 240
 
+// Something can be replaced at once: a picture in a menu, a line of text. Most of
+// what changes there can't be followed, and what can is luck, while the
+// surroundings stand still. Moving it would only show scraps of both.
+float Followed(float4 t) { return clamp((1 - t.w - t.z) / kAstray, 0, t.w); }  // part of an area that moves and is trusted
+bool Astray(float4 t) { return t.z > 0 && 1 - t.w > kAstrayShare; }
+
+bool Replaced(float2 uv) {
+    float2 block;
+    trusted[3].GetDimensions(block.x, block.y);
+    block = 1 / block;
+    float4 wide = 0;
+    int i;
+    [unroll] for (i = 4; i < 8; ++i) wide += 0.25 * trusted[3].SampleLevel(linearClamp, uv + kDir8[i] * block, 0);
+    // Beside something small and fast a lot can't be followed either: what it covers.
+    // But then the wider area has as much that can.
+    if (wide.z < 0.5 * (1 - wide.w) || !(Astray(trusted[2].SampleLevel(linearClamp, uv, 0)) || Astray(trusted[3].SampleLevel(linearClamp, uv, 0)) || Astray(wide)))
+        return false;
+    // Every way, the first area that is certain: does it stand still?
+    static const int kSteps[6] = {1, 2, 3, 5, 7, 10};
+    int stands = 0, moves = 0;
+    [loop] for (i = 0; i < 8; ++i) {
+        [loop] for (int s = 0; s < 6; ++s) {
+            float2 q = uv + kDir8[i] * kSteps[s] * block;
+            if (any(q < 0 || q > 1)) break;
+            float4 t = trusted[3].SampleLevel(linearClamp, q, 0);
+            if (t.w < 0.8) continue;
+            float followed = Followed(t);
+            moves += followed > 0.1;
+            stands += t.w - followed > 0.8;
+            break;
+        }
+    }
+    return stands > moves * 4;
+}
+
+// A page or a row that slides out of the picture: what's further inside, straight
+// up, down or to the side, moves this way, and that takes this spot out as well.
+bool Leaves(int2 p, out float2 mv) {
+    static const int kFar[11] = {3, 8, 14, 22, 32, 46, 64, 90, 128, 180, 240};
+    const int2 maxC = int2(gridSize) - 1;
+    int nearest = 1000;
+    mv = 0;
+    [loop] for (int i = 0; i < 4; ++i) {
+        [loop] for (int s = 0; s < 11 && kFar[s] < nearest; ++s) {
+            int2 q = p + kDir8[i] * kFar[s];
+            if (any(q < 0 || q > maxC)) break;
+            float4 t = trusted[0].Load(int3(q, 0));
+            float2 to = (p + 0.5) * cell + t.xy;
+            if (t.w < 0.5 || dot(t.xy, kDir8[i]) > -4 * videoSize.y / 1080 || all(to > 0 && to < videoSize)) continue;
+            if (Followed(trusted[2].SampleLevel(linearClamp, (q + 0.5) / gridSize, 0)) < 0.4) continue;  // just luck
+            nearest = kFar[s];
+            mv = t.xy;
+            break;
+        }
+    }
+    return nearest < 1000;
+}
+
 // Replaces untrusted motion: from a similar-looking trusted spot nearby, else a
 // smooth blend of the wider area. Moving together a little wrong looks far
-// better than tearing. w = 1 where the spot is hidden in the other frame.
+// better than tearing. w = 1 where the spot is hidden in the other frame, -1 where
+// it was replaced; a little less if a match was found all the same, so that CSCut
+// doesn't take a menu for a cut.
 [numthreads(8, 8, 1)] void CSCheck(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= uint2(gridSize))) return;
     int2 p = int2(id.xy), maxC = int2(gridSize) - 1;
@@ -738,7 +1069,45 @@ Texture2D<float4> groundWide : register(t12);  // ...and 240
         [unroll] for (int k = 0; k < 8; ++k) area += 0.02 * groundWide.SampleLevel(linearClamp, uv + kDir8[k] * float2(0.12, 0.2), 0);
     }
     bool likely = onGround && area.x > kGroundShare * area.y && abs(shade - area.z / max(area.x, 1e-4)) < kShade * 2.5;
-    if (trusted[0].Load(int3(p, 0)).w > 0.5) {
+    const uint menu = plane.Load(80);
+    [branch] if (menu != NO_MENU && movingMask.SampleLevel(linearClamp, uv, 0) > 0.3) {
+        const float certain = Mismatch(p) >= kMismatch ? 1 : 0.98;
+        Prepare(p);
+        const float stays = MatchCost(0);
+        // As it is, unless it only got brighter or darker: that's a soft change.
+        const float4 asItIs = float4(0, 0, f.z, stays < kNoMatch ? 0 : -certain);
+        if (menu == REPLACED) {
+            flowOut[p] = asItIs;
+            return;
+        }
+        const float2 slide = Slide();
+        const float4 known = trusted[0].Load(int3(p, 0));
+        const uint2 total = plane.Load2(92);  // seen sliding, of all there is
+        const bool holdsUp = total.x > asfloat(plane.Load(112)) * total.y;
+        if (known.w > 0.5 && (length(known.xy) < unit || (holdsUp && length(known.xy - slide) < 4 * unit))) {
+            flowOut[p] = float4(known.xy, f.z, 0);
+            return;
+        }
+        float2 size;
+        blocks.GetDimensions(size.x, size.y);
+        float4 wide = 0;
+        [unroll] for (int k = 4; k < 8; ++k) wide += blocks.SampleLevel(linearClamp, ((p + 0.5) / 16 + kDir8[k] * 0.5) / size, 0);
+        if (wide.w > 1.5) {  // it's part of what slides, whether it has a match or not
+            const float2 end = (p + 0.5) * cell + slide;
+            const bool away = any(end < 0 || end > videoSize);
+            const float fits = MatchCost(slide);
+            if (!holdsUp || stays < (away ? kNoMatch * 0.5 : fits * 0.7)) flowOut[p] = asItIs;  // like a title laid over it
+            else if (away) flowOut[p] = float4(slide, f.z, certain);
+            else flowOut[p] = float4(slide, f.z, fits < kNoMatch * 1.7 ? 0 : -certain);
+            return;
+        }
+        if (wide.y > kReplaced * wide.x) {
+            flowOut[p] = asItIs;
+            return;
+        }
+    }
+    const bool replaced = Replaced(uv);
+    if (trusted[0].Load(int3(p, 0)).w > 0.5 && !replaced) {
         // Blurred ground can agree on the wrong thing, too.
         bool swap = false;
         if (likely && length(ground - f.xy) > 3 * unit) {
@@ -749,11 +1118,11 @@ Texture2D<float4> groundWide : register(t12);  // ...and 240
         flowOut[p] = swap ? float4(ground, f.z, leaves) : float4(f.xyz, 0);
         return;
     }
-    static const int kRing[5] = {1, 2, 3, 5, 8};
+    static const int kRing[8] = {1, 2, 3, 5, 8, 14, 22, 32};
     float2 fill = f.xy;
     float bestW = 0, near = 0, onPlane = 0;
     int i;
-    [loop] for (int r = 0; r < 5; ++r) {
+    [loop] for (int r = 0; r < 8 && (r < 5 || bestW == 0); ++r) {
         [loop] for (i = 0; i < 8; ++i) {
             int2 q = p + kDir8[i] * kRing[r];
             if (any(q < 0 || q > maxC)) continue;
@@ -770,29 +1139,47 @@ Texture2D<float4> groundWide : register(t12);  // ...and 240
             if (w > bestW) { bestW = w; fill = t.xy; }
         }
     }
-    if (bestW == 0) {
-        float left = 1;
-        float2 sum = 0;
-        [unroll] for (i = 1; i < 5; ++i) {
-            float4 t = trusted[i].SampleLevel(linearClamp, uv, 0);
-            float w = left * saturate(t.w * 6.0);
-            sum += t.xy / max(t.w, 1e-4) * w;
-            left -= w;
-        }
-        if (left < 0.9) fill = sum / (1 - left);
+    // What the surroundings do, from as near as anything is known.
+    float left = 1;
+    float2 around = 0;
+    [unroll] for (i = 1; i < 5; ++i) {
+        float4 t = trusted[min(i, 3)].SampleLevel(linearClamp, uv, 0);
+        float w = left * saturate(t.w * 6.0);
+        around += t.xy / max(t.w, 1e-4) * w;
+        left -= w;
     }
+    around = left < 0.98 ? around / (1 - left) : 0;
+    // Next to nothing could be followed here, like in an explosion: whatever was
+    // found is luck. (Unless it's because everything moves out of the picture.)
+    const float2 goes = ((p + 0.5) * cell + (bestW > 0 ? fill : around)) / videoSize;
+    const bool lost = all(goes > 0 && goes < 1) && trusted[3].SampleLevel(linearClamp, uv, 0).w < 0.4;
+    if (lost || bestW == 0) fill = around;
     bool hidden = Mismatch(p) >= kMismatch;
     Prepare(p);
     float fillCost = MatchCost(fill);
     float ownCost = MatchCost(f.xy);
     if (!hidden) {  // matches fine, just has no backing: keep it if it's clearly something of its own
-        if (fillCost > ownCost + kDistinct) { fill = f.xy; fillCost = ownCost; }
+        if (!lost && fillCost > ownCost + kDistinct) { fill = f.xy; fillCost = ownCost; }
     }
-    [branch] if (onGround && MatchCost(0) > kStill && !Unmistakable(min(ownCost, fillCost))) {
+    [branch] if (onGround && (!lost || leaves || likely || MatchCost(ground) < min(ownCost, fillCost)) && MatchCost(0) > kStill && !Unmistakable(min(ownCost, fillCost))) {
         // Leaving the picture: nothing to compare, so go by what's around.
         bool fits = leaves ? likely || (near > 0 && onPlane >= near * 0.5)
                            : MatchCost(ground) < fillCost + (likely ? kLikely : 0) && Shade(p, ground) < Shade(p, fill) + kShade;
-        if (fits && !(near > 0.5 && onPlane < near * 0.15 && !likely)) { fill = ground; hidden = leaves; }
+        if (fits && !(near > 0.5 && onPlane < near * 0.15 && !likely)) {
+            flowOut[p] = float4(ground, f.z, leaves);
+            return;
+        }
+    }
+    [branch] if (replaced || bestW == 0 || min(fillCost, ownCost) > kNoMatch || trusted[2].SampleLevel(linearClamp, uv, 0).w < 0.4) {
+        float2 away;
+        if (Leaves(p, away)) {
+            flowOut[p] = float4(away, f.z, hidden ? 1 : 0.98);
+            return;
+        }
+    }
+    if (replaced) {
+        flowOut[p] = float4(0, 0, f.z, hidden ? -1 : -0.98);
+        return;
     }
     flowOut[p] = float4(fill, f.z, hidden);
 }
@@ -805,11 +1192,11 @@ RWByteAddressBuffer statsOut : register(u0);
     if (any(id.xy >= uint2(gridSize))) return;
     float4 f = flowFwd.Load(int3(id.xy, 0));
     statsOut.InterlockedAdd(0, uint(saturate(f.z * 4.0) * 255.0));
-    statsOut.InterlockedAdd(4, uint(f.w * 255.0));
+    statsOut.InterlockedAdd(4, abs(f.w) > 0.99 ? 255u : 0u);
     statsOut.InterlockedAdd(8, 255u);
     if (movingMask.SampleLevel(linearClamp, (id.xy + 0.5) / gridSize, 0) > 0.5) {
         statsOut.InterlockedAdd(12, 1);
-        if (f.w > 0.5 || f.z > 0.03) statsOut.InterlockedAdd(16, 1);
+        if (abs(f.w) > 0.5 || f.z > 0.03) statsOut.InterlockedAdd(16, 1);
     }
 }
 
@@ -854,7 +1241,7 @@ Texture2D<uint> splatInB : register(t5);
 
 static float2 gBest, gVis;
 static float gBestCost, gShade, gSpeed, gDiff;
-static bool gStays, gCovers;
+static bool gStays, gCovers, gMarked;
 
 // Could this motion pass through this spot? Keeps the most convincing one.
 void Consider(float2 center, float2 mv) {
@@ -878,7 +1265,9 @@ void Consider(float2 center, float2 mv) {
     float both = min(va, vb), one = max(va * max(fa.w, 0.5), vb * max(fb.w, 0.5));
     bool under = any(mv != 0) && max(overlayMask.SampleLevel(linearClamp, ua, 0).y, overlayMask.SampleLevel(linearClamp, ub, 0).y) > 0.2;
     if (under) one = 1;
-    float cost = lerp(lerp(0.30 + diff, 0.10, one), diff, both);
+    // Marked in CSCheck: it has no match, but this is what it does.
+    const bool marked = any(mv != 0) && ((va > 0.5 && fa.w < -0.5) || (vb > 0.5 && fb.w < -0.5));
+    float cost = lerp(lerp(0.30 + diff, 0.10, one), marked ? min(diff, 0.02) : diff, both);
     if (both > 0) cost += kBehind * both * saturate(1 - Apart(wideAB, ua, mv) / kInFront);
     // The ground lies below everything, so it can't pass over a spot that looks
     // the same in both frames (a shadow, the player) but different from it.
@@ -895,11 +1284,13 @@ void Consider(float2 center, float2 mv) {
         gBestCost = cost;
         gDiff = diff;
         gBest = mv;
+        gMarked = marked;
         gVis = float2(va, vb);
     }
 }
 
-// xy = motion through this spot, z = how visible it is in A, w = in B.
+// xy = motion through this spot, z = how visible it is in A, w = in B. Both 2 where
+// it was replaced.
 [numthreads(8, 8, 1)] void CSResolve(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= uint2(gridSize))) return;
     float2 center = (id.xy + 0.5) * cell;
@@ -914,6 +1305,13 @@ void Consider(float2 center, float2 mv) {
     gStays = abs(shadeA - shadeB) < 0.05;
     gSpeed = min(length(flowAB.Load(int3(id.xy, 0)).xy), length(flowBA.Load(int3(id.xy, 0)).xy));  // how fast this very spot moves
     gCovers = false;
+    // Replaced at once: nothing to move, show it as it is. PSWarp knows it by the 2.
+    const float4 ownA = flowAB.Load(int3(id.xy, 0)), ownB = flowBA.Load(int3(id.xy, 0));
+    if ((ownA.w < -0.5 && all(ownA.xy == 0)) || (ownB.w < -0.5 && all(ownB.xy == 0))) {
+        flowOut[id.xy] = float4(0, 0, 2, 2);
+        return;
+    }
+    gMarked = false;
     Consider(center, 0);
     [loop] for (int i = 0; i < 9; ++i) {
         int3 q = int3(clamp(int2(id.xy) + int2(i % 3, i / 3) - 1, int2(0, 0), maxC), 0);
@@ -922,13 +1320,16 @@ void Consider(float2 center, float2 mv) {
         if (b) Consider(center, -flowBA.Load(int3(ib % w, ib / w, 0)).xy);
     }
     // Where the frames show different things, like a hand that turned, fading
-    // would show both at once, see-through. Better to lean on the nearer one.
+    // would show both at once, see-through. Better to lean on the nearer one, if
+    // the spot is within the picture there.
     float differ = smoothstep(kDiffer.x, kDiffer.y, gDiff), later = (phase - 0.5) * 12;
-    gVis *= 1 - differ * saturate(float2(later, -later));
+    const float2 inA = (center - gBest * phase) / videoSize, inB = (center + gBest * (1 - phase)) / videoSize;
+    if (all(inA > 0 && inA < 1) && all(inB > 0 && inB < 1)) gVis *= 1 - differ * saturate(float2(later, -later));
     if (gCovers) {  // so something lies over the ground here: say so, or the ground around would take it back
         if (gBestCost >= 0.3) gBest = 0;
         gVis = 1;
     }
+    if (gMarked) gVis = 2;
     flowOut[id.xy] = float4(gBest, gVis);
 }
 
@@ -939,6 +1340,10 @@ Texture2D<float4> colorB : register(t1);
 Texture2D<float4> flowMid : register(t2);
 ByteAddressBuffer stats : register(t3);
 Texture2D<float2> cover : register(t4);  // from CSCover
+
+Texture2D<float4> layers : register(t5);  // from CSLayers
+Texture2D<float4> places : register(t6);
+Texture2D<float4> bars : register(t7);  // from CSBars
 
 struct VSOut { float4 pos : SV_Position; };
 
@@ -976,6 +1381,15 @@ float2 Cover(float2 p) { return cover.SampleLevel(linearClamp, p / videoSize, 0)
 // What lies under an overlay or beyond the edge can't be seen in that frame.
 float Visible(float2 p, float2 mv) { return dot(mv, mv) < 4 ? 1 : (1 - Cover(p).y) * Inside(p, mv); }
 
+// Where only one frame reaches, the other has nothing to add but its smeared border.
+void UseInside(float2 pa, float2 pb, float2 mv, inout float3 a, inout float3 b) {
+    if (dot(mv, mv) < 4) return;
+    float inA = Inside(pa, mv), inB = Inside(pb, mv);
+    float3 was = a;
+    a = lerp(b, a, saturate(inA / max(inB, 1e-3)));
+    b = lerp(was, b, saturate(inB / max(inA, 1e-3)));
+}
+
 // How far to lean from frame A to B. Both visible: cross-fade. Otherwise lean on
 // the one that can see it.
 float Lean(float2 vis) {
@@ -994,18 +1408,116 @@ Pair Same(float3 color) {
     return o;
 }
 
+// Two views of the same thing: mixed as time goes by. Of different things: the
+// nearer one, or the one that has it at all.
+float3 Either(float3 a, float3 b, float seenA, float seenB) {
+    const float differ = smoothstep(0.05, 0.12, dot(abs(a - b), 1.0 / 3)), better = seenB / (seenA + seenB + 1e-5);
+    const float lean = lerp(phase, phase < 0.5 ? 0 : 1, differ);
+    return lerp(a, b, lerp(lean, saturate((better - 0.5) * 3 + 0.5), differ * smoothstep(0.2, 0.4, abs(better - 0.5))));
+}
+
+// A menu needs no guessing: every spot shows either what stands still there or the
+// block that slides, as one piece. Decided at half size, for every picture drawn.
+// x: slides, y: rather from B, z: how much of this is certain here, w: fades.
+RWTexture2D<float4> chosenOut : register(u0);
+Texture2D<float4> chosenIn : register(t0);
+
+[numthreads(8, 8, 1)] void CSChoose(uint3 id : SV_DispatchThreadID) {
+    if (any(id.xy >= uint2(gridSize)) || plane.Load(80) != SLIDES || plane.Load(132) == 0) return;
+    const float4 place = places.Load(int3(id.xy, 0));  // within the window, a title laid over it, near what slides, detail
+    [branch] if (place.z == 0) {
+        chosenOut[id.xy] = float4(0, 0.5, 0, 0);
+        return;
+    }
+    const float2 inv = 1 / videoSize, p = (id.xy + 0.5) / gridSize * videoSize, slide = asfloat(plane.Load2(84)), pa = p - slide * phase, pb = p + slide * (1 - phase);
+    const bool inA = all(pa > 0 && pa < videoSize), inB = all(pb > 0 && pb < videoSize);
+    const float4 here = layers.Load(int3(id.xy, 0)), la = layers.SampleLevel(linearClamp, pa * inv, 0), lb = layers.SampleLevel(linearClamp, pb * inv, 0);
+    const float4 fixed = bars.Load(int3(id.xy, 0)), fixedA = bars.SampleLevel(linearClamp, pa * inv, 0), fixedB = bars.SampleLevel(linearClamp, pb * inv, 0);
+    const float title = saturate(fixed.y * 2 - 0.5), bar = fixed.z;
+    // Can it be seen sliding, from either frame? Not if there's a title or a bar.
+    const float2 clear = float2(inA * (1 - max(saturate(fixedA.x * 2 - 0.3), fixedA.z)), inB * (1 - max(saturate(fixedB.x * 2 - 0.3), fixedB.z)));
+    const float2 goes = float2(max(la.x, la.y) * inA, max(lb.x, lb.y) * inB);
+    const float2 may = max(max(goes, float2(la.w, lb.w)), max(float2(fixedA.w, fixedB.w), 0.05)) * clear;
+    // How well does sliding explain both frames, right here? Thin letters never
+    // match exactly, so compared to the detail there is.
+    float slides = 0, lo = 1, hi = 0;
+    float2 lights[9], middle = 0, low = 1, high = 0;
+    [unroll] for (int k = 0; k < 9; ++k) {
+        const float2 o = (int2(k % 3, k / 3) - 1) * 2 * videoSize.y / 1080;
+        const float3 a = colorA.SampleLevel(linearClamp, (pa + o) * inv, 0).rgb, b = colorB.SampleLevel(linearClamp, (pb + o) * inv, 0).rgb;
+        slides += dot(abs(a - b), 1.0 / 27);
+        const float2 light = float2(dot(a, 1.0 / 3), dot(b, 1.0 / 3));
+        lo = min(lo, min(light.x, light.y));
+        hi = max(hi, max(light.x, light.y));
+        lights[k] = light;
+        middle += light / 9;
+        low = min(low, light);
+        high = max(high, light);
+    }
+    // A page that fades in: the same detail, only stronger. Neither frame knows better then.
+    float unlike = 0;
+    const float2 range = high - low + 0.004;
+    [unroll] for (int n = 0; n < 9; ++n) {
+        const float2 at = (lights[n] - middle) / range;
+        unlike += abs(at.x - at.y) / 9;
+    }
+    const float fades = (1 - smoothstep(0.1, 0.2, unlike)) * saturate(min(range.x, range.y) * 40 - 0.5) * (inA && inB);
+    const float moving = 1 - smoothstep(0.12, 0.24, (slides - 0.012) / (hi - lo + 0.05));
+    const float standing = max(1 - smoothstep(0.12, 0.24, (here.z / 4 - 0.012) / (place.w + 0.05)), title);
+    // Both do: it's plain, or something passes there. Titles are in front, else what slides is.
+    const float member = saturate(max(goes.x, goes.y) * 2 - 0.5);
+    // Neither, or only one frame has it: it's new, or on its way out of sight.
+    const float block = saturate(max(clear.x, clear.y) * 2 - 0.5), lone = saturate(abs(may.x - may.y) * 2 - 0.5);
+    const float moves = (1 - max(title, bar)) * (inA && inB ? lerp(lerp(block, lone * fixed.w, standing), lerp(1, member, standing), moving) : max(lone, block * (1 - standing)));
+    const float2 seen = float2(inA * (max(may.x, max(moving, fades)) + 1e-4), inB * (max(may.y, max(moving, fades)) + 1e-4));
+    chosenOut[id.xy] = float4(moves, seen.y / (seen.x + seen.y + 1e-5), place.z, fades * (1 - moving));
+}
+
+// A few spots that differ from all around them are mistakes.
+[numthreads(8, 8, 1)] void CSSmooth(uint3 id : SV_DispatchThreadID) {
+    if (any(id.xy >= uint2(gridSize)) || plane.Load(80) != SLIDES || plane.Load(132) == 0) return;
+    const int2 p = int2(id.xy), last = int2(gridSize) - 1;
+    float2 sum = 0, wide = 0;
+    [loop] for (int i = 0; i < 25; ++i) {
+        const int2 o = int2(i % 5, i / 5) - 2;
+        const float weight = (3 - abs(o.x)) * (3 - abs(o.y)) / 81.0;
+        sum += chosenIn.Load(int3(clamp(p + o, int2(0, 0), last), 0)).xy * weight;
+        wide += chosenIn.Load(int3(clamp(p + o * 3, int2(0, 0), last), 0)).yw * weight;
+    }
+    // In a page that fades every spot differs, so there a few more have to agree.
+    chosenOut[id.xy] = float4(smoothstep(0.35, 0.65, sum.x), lerp(sum.y, wide.x, smoothstep(0.1, 0.25, wide.y)), chosenIn.Load(int3(p, 0)).z, 0);
+}
+
+float4 Menu(float2 p, int3 ip, float2 slide) {
+    const float2 inv = 1 / videoSize, pa = p - slide * phase, pb = p + slide * (1 - phase);
+    const float4 chosen = layers.SampleLevel(linearClamp, p * inv, 0);
+    [branch] if (chosen.z == 0) return 0;
+    const float3 still = Either(colorA.Load(ip).rgb, colorB.Load(ip).rgb, 1, 1);
+    [branch] if (chosen.x == 0) return float4(still, chosen.z);
+    const float3 moved = Either(Crisp(colorA, pa), Crisp(colorB, pb), 1 - chosen.y, chosen.y);
+    return float4(lerp(still, moved, chosen.x), chosen.z);
+}
+
 Pair PSWarp(VSOut i) {
     float2 p = i.pos.xy;
     int3 ip = int3(p, 0);
+    float4 menu = 0;
+    const uint kind = plane.Load(80);
+    [branch] if ((flags & F_MENU) && kind != NO_MENU && plane.Load(132) > 0) {
+        const uint2 total = plane.Load2(92);
+        if (kind == SLIDES && total.x > asfloat(plane.Load(112)) * total.y) menu = Menu(p, ip, asfloat(plane.Load2(84)));
+        else menu = float4(Either(colorA.Load(ip).rgb, colorB.Load(ip).rgb, 1, 1), 1);  // replaced, or it leapt too far
+        if (menu.a > 0.999) return Same(menu.rgb);
+    }
     // A cut between scenes: nothing sensible lies in between, so don't invent it.
     float n = max(1.0, float(stats.Load(8)));
-    if (stats.Load(4) / n > 0.65 && stats.Load(0) / n > 0.03) return Same(colorA.Load(ip).rgb);
+    if (stats.Load(4) / n > 0.65 && stats.Load(0) / n > 0.03) return Same(lerp(colorA.Load(ip).rgb, menu.rgb, menu.a));
 
     // Something small jumps in a picture that otherwise stands still, like the
     // highlight in a menu. Two half pictures of it look like a smear; the
     // nearest real frame is just crisp.
     float moving = stats.Load(12), unsure = stats.Load(16);
-    if (moving < n / 255 * kCalm && unsure > moving * kUnsure) return Same(phase < 0.5 ? colorA.Load(ip).rgb : colorB.Load(ip).rgb);
+    if (moving < n / 255 * kCalm && unsure > moving * kUnsure) return Same(lerp(phase < 0.5 ? colorA.Load(ip).rgb : colorB.Load(ip).rgb, menu.rgb, menu.a));
 
     float2 g = p / cell - 0.5, f = frac(g);
     int2 g0 = int2(floor(g)), maxC = int2(gridSize) - 1;
@@ -1032,6 +1544,9 @@ Pair PSWarp(VSOut i) {
             a = Crisp(colorA, pa);
             b = Crisp(colorB, pb);
         }
+        // Sliding straight and as one, like a page in a menu: then it's certain.
+        const float2 bends = hi - lo, way = abs(mv.xy) * 1080 / videoSize.y;
+        if (max(bends.x, bends.y) < 0.1 * videoSize.y / 1080 && min(way.x, way.y) < 0.25) UseInside(pa, pb, mv.xy, a, b);
         float2 seen = mv.zw * float2(Visible(pa, mv.xy), Visible(pb, mv.xy));
         lean = Lean(seen);
         sight = max(seen.x, seen.y);
@@ -1067,9 +1582,20 @@ Pair PSWarp(VSOut i) {
         lean /= total;
     }
 
+    float3 sa = colorA.Load(ip).rgb, sb = colorB.Load(ip).rgb;
+    // Replaced at once: the nearest real frame, not a mix. Where the rest slides,
+    // moved along with it.
+    float2 replaced = 0;
+    [unroll] for (k = 0; k < 4; ++k) replaced += w[k] * saturate(min(m[k].z, m[k].w) - 1) * (all(m[k].xy == 0) ? float2(1, 0) : float2(0, 1));
+    float3 nearest = phase < 0.5 ? a : b;
+    a = lerp(a, nearest, replaced.y);
+    b = lerp(b, nearest, replaced.y);
+    nearest = phase < 0.5 ? sa : sb;
+    a = lerp(a, nearest, replaced.x);
+    b = lerp(b, nearest, replaced.x);
+
     // HUD, text, crosshairs: a detailed pixel that is identical in both frames
     // isn't moving, whatever happens behind it.
-    float3 sa = colorA.Load(ip).rgb, sb = colorB.Load(ip).rgb;
     float still = saturate(1.5 - dot(abs(sa - sb), 1.0 / 3) * 96.0);
     [branch] if (still > 0) {
         int2 maxP = int2(videoSize) - 1;
@@ -1087,7 +1613,9 @@ Pair PSWarp(VSOut i) {
     // Nobody knows what's here: a soft mix is less conspicuous than a wrong copy.
     float3 soft = lerp(sa, sb, phase);
     float lost = max(Cover(p).x, saturate(1 - sight * 10));
-    Pair o = {float4(lerp(a, soft, lost), lean), float4(lerp(b, soft, lost), sight)};
+    a = lerp(lerp(a, soft, lost), menu.rgb, menu.a);
+    b = lerp(lerp(b, soft, lost), menu.rgb, menu.a);
+    Pair o = {float4(a, lean), float4(b, sight)};
     return o;
 }
 
