@@ -3,8 +3,14 @@
 #include <wincodec.h>
 #include <mfapi.h>
 #include <avrt.h>
+#include <emmintrin.h>
 #include <algorithm>
 #include <cmath>
+
+// Compiled from enhance.hlsl by build.bat.
+#include "fx_PSUpscale.h"
+#include "fx_PSSharpen.h"
+#include "fx_PSShrink.h"
 
 static const char kShaderSrc[] = R"hlsl(
 struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
@@ -96,6 +102,20 @@ const wchar_t FullScreen[] = L"", BackToWindow[] = L"", Monitor[] = L""
 
 static const D2D1_COLOR_F kAccent = {1.0f, 0.33f, 0.38f, 1.0f};  // Joy-Con red
 
+static double Seconds(LONGLONG qpc) {
+    static const double perSecond = [] {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        return double(f.QuadPart);
+    }();
+    return double(qpc) / perSecond;
+}
+static double Now() {
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return Seconds(t.QuadPart);
+}
+
 static D2D1_COLOR_F White(float a) { return {1, 1, 1, a}; }
 static D2D1_RECT_F ToD2D(const RectF& r) { return {r.l, r.t, r.r, r.b}; }
 
@@ -162,11 +182,15 @@ void Renderer::ShowOsd(const std::wstring& text) {
     });
 }
 
-void Renderer::SetOptions(bool keepAspect, bool allowTearing, Scaling scaling) {
+void Renderer::SetOptions(bool keepAspect, bool allowTearing, Scaling scaling, float sharpness, int aiHeight,
+                          bool smoothMotion) {
     Update([&](Shared& s) {
         s.keepAspect = keepAspect;
         s.tearing = allowTearing;
         s.scaling = scaling;
+        s.sharpness = sharpness;
+        s.aiHeight = aiHeight;
+        s.smooth = smoothMotion;
     });
 }
 
@@ -205,7 +229,8 @@ bool Renderer::CreateDevice() {
     if (SUCCEEDED(factory.As(&factory5)))
         factory5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tearing, sizeof(tearing));
     tearingSupported_ = tearing != FALSE;
-    swapFlags_ = tearingSupported_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
+    swapFlags_ = (tearingSupported_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0) |
+                 DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
 
     DXGI_SWAP_CHAIN_DESC1 sd{};
     sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -227,6 +252,11 @@ bool Renderer::CreateDevice() {
         return false;
     }
     factory->MakeWindowAssociation(hwnd_, DXGI_MWA_NO_ALT_ENTER);
+    ComPtr<IDXGISwapChain2> swap2;
+    if (swapFlags_ && SUCCEEDED(swap_.As(&swap2))) {
+        swap2->SetMaximumFrameLatency(1);
+        swapReady_ = swap2->GetFrameLatencyWaitableObject();
+    }
 
     ComPtr<ID3DBlob> blob;
     if (FAILED(Compile("VSMain", "vs_4_0", blob))) return false;
@@ -239,6 +269,11 @@ bool Renderer::CreateDevice() {
         if (FAILED(Compile(ps.entry, "ps_4_0", blob))) return false;
         dev_->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, ps.out->ReleaseAndGetAddressOf());
     }
+
+    // Optional: without these, Enhanced scaling falls back to Sharp.
+    dev_->CreatePixelShader(fx_PSUpscale, sizeof(fx_PSUpscale), nullptr, psUpscale_.ReleaseAndGetAddressOf());
+    dev_->CreatePixelShader(fx_PSSharpen, sizeof(fx_PSSharpen), nullptr, psSharpen_.ReleaseAndGetAddressOf());
+    dev_->CreatePixelShader(fx_PSShrink, sizeof(fx_PSShrink), nullptr, psShrink_.ReleaseAndGetAddressOf());
 
     D3D11_SAMPLER_DESC samp{};
     samp.AddressU = samp.AddressV = samp.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
@@ -328,6 +363,13 @@ void Renderer::RecoverDevice() {
     ReleaseSizeDependent();
     ReleaseTextures();
     hasVideo_ = false;
+    StopSmooth();
+    gen_.Release();
+    neural_.Release();
+    neuralFailed_ = false;
+    smoothOn_ = false;  // set up again on the new device
+    if (swapReady_) CloseHandle(swapReady_);
+    swapReady_ = nullptr;
     swap_.Reset();
     ctx_.Reset();
     dev_.Reset();
@@ -342,6 +384,20 @@ void Renderer::ReleaseTextures() {
     uploadUVSrv_.Reset();
     convertedSrv_.Reset();
     convertedRtv_.Reset();
+    picture_ = nullptr;
+    pictureSrv_ = nullptr;
+    neuralOn_ = false;
+    fitted_.Reset();
+    fittedSrv_.Reset();
+    fittedRtv_.Reset();
+    fitW_ = fitH_ = 0;
+    queue_.clear();
+    spare_.clear();
+    lastRows_.clear();
+    scaled_.Reset();
+    scaledSrv_.Reset();
+    scaledRtv_.Reset();
+    scaledW_ = scaledH_ = 0;
     texW_ = texH_ = 0;
     texFmt_ = PixFmt::None;
 }
@@ -414,7 +470,31 @@ void Renderer::DrawPass(ID3D11RenderTargetView* rtv, const D3D11_VIEWPORT& vp, I
     ctx_->PSSetShaderResources(0, 2, none);
 }
 
-bool Renderer::Upload(const Frame& f) {
+// Compares every fourth row with the previous frame. A repeated picture is the
+// same to the byte; the tolerance is for cards that add a little noise.
+bool Renderer::SameAsLast(const BYTE* scan0, LONG pitch, UINT rowBytes, UINT rows) {
+    const UINT step = 4, blocks = rowBytes / 64, kept = rows / step;
+    const size_t size = size_t(blocks) * 64 * kept;
+    bool same = lastRows_.size() == size;
+    lastRows_.resize(size);
+    BYTE* last = lastRows_.data();
+    for (UINT y = 0; y < kept; ++y) {
+        const BYTE* row = scan0 + ptrdiff_t(y * step) * pitch;
+        for (UINT b = 0; same && b < blocks; ++b) {
+            __m128i sum = _mm_setzero_si128();
+            for (int i = 0; i < 64; i += 16)
+                sum = _mm_add_epi64(sum, _mm_sad_epu8(_mm_loadu_si128((const __m128i*)(row + b * 64 + i)),
+                                                      _mm_loadu_si128((const __m128i*)(last + b * 64 + i))));
+            same = _mm_cvtsi128_si32(sum) + _mm_cvtsi128_si32(_mm_srli_si128(sum, 8)) <= 64 * 2;
+        }
+        memcpy(last, row, size_t(blocks) * 64);
+        last += size_t(blocks) * 64;
+    }
+    return same;
+}
+
+// duplicate: pass it to skip (and report) a frame that repeats the previous one.
+bool Renderer::Upload(const Frame& f, bool* duplicate) {
     if (f.fmt == PixFmt::None || !f.width || !f.height) return false;
     if (!EnsureTextures(f.width, f.height, f.fmt)) return false;
 
@@ -446,6 +526,13 @@ bool Renderer::Upload(const Frame& f) {
     if (nv12 && pitch > 0) planeRows = std::max<UINT>(f.height, UINT(length / (UINT(pitch) * 3 / 2)));
     const size_t needed = size_t(std::abs(pitch)) * (nv12 ? planeRows + f.height / 2 : f.height);
 
+    if (duplicate && hasVideo_ && !(length && needed > length) && SameAsLast(scan0, pitch, rowBytes, f.height)) {
+        *duplicate = true;
+        if (locked2d) buffer2d->Unlock2D();
+        else buffer->Unlock();
+        return true;
+    }
+
     auto copyPlane = [&](ID3D11Texture2D* tex, const BYTE* src, UINT rows, UINT bytes) -> HRESULT {
         D3D11_MAPPED_SUBRESOURCE mapped{};
         HRESULT h = ctx_->Map(tex, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
@@ -467,9 +554,9 @@ bool Renderer::Upload(const Frame& f) {
     const bool full = f.nominalRange == MFNominalRange_0_255     ? true
                       : f.nominalRange == MFNominalRange_16_235 ? false
                                                                 : f.mjpegSource;
-    const bool bt709 = f.yuvMatrix == MFVideoTransferMatrix_BT709  ? true
-                       : f.yuvMatrix == MFVideoTransferMatrix_BT601 ? false
-                                                                    : (!f.mjpegSource && f.height >= 720);
+    const bool bt709 = f.hdMatrix || f.yuvMatrix == MFVideoTransferMatrix_BT709 ? true
+                       : f.yuvMatrix == MFVideoTransferMatrix_BT601                ? false
+                                                                                   : (!f.mjpegSource && f.height >= 720);
     ShaderParams p = {
         {full ? 0.0f : 16.0f / 255, full ? 1.0f : 255.0f / 219, 128.0f / 255, full ? 1.0f : 255.0f / 224},
         {bt709 ? 1.5748f : 1.402f, bt709 ? 0.187324f : 0.344136f, bt709 ? 0.468124f : 0.714136f,
@@ -487,34 +574,393 @@ bool Renderer::Upload(const Frame& f) {
     return true;
 }
 
-void Renderer::Draw(float osdAlpha) {
+void Renderer::SetParams(float srcW, float srcH, float dstW, float dstH) {
+    // For the scaling shaders; Upload fills in its own.
+    const ShaderParams p = {{cur_.sharpness}, {srcW / dstW, srcH / dstH}, {0, 0, srcW, srcH}};
+    D3D11_MAPPED_SUBRESOURCE cb{};
+    if (FAILED(ctx_->Map(params_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &cb))) return;
+    memcpy(cb.pData, &p, sizeof(p));
+    ctx_->Unmap(params_.Get(), 0);
+}
+
+// Where the video goes in the window.
+D3D11_VIEWPORT Renderer::VideoArea() const {
+    float x = 0, y = 0, w = float(bbW_), h = float(bbH_);
+    if (cur_.keepAspect && texW_ && texH_) {
+        const float s = std::min(w / texW_, h / texH_);
+        const float vw = std::round(texW_ * s), vh = std::round(texH_ * s);
+        x = std::floor((w - vw) / 2);
+        y = std::floor((h - vh) / 2);
+        w = vw;
+        h = vh;
+    }
+    return {x, y, w, h, 0, 1};
+}
+
+void Renderer::DrawVideo(ID3D11ShaderResourceView* video, const D3D11_VIEWPORT& vp) {
+    // Ask the picture itself: frames queued before a change may differ in size.
+    ComPtr<ID3D11Resource> resource;
+    ComPtr<ID3D11Texture2D> tex;
+    D3D11_TEXTURE2D_DESC src{};
+    video->GetResource(&resource);
+    if (FAILED(resource.As(&tex))) return;
+    tex->GetDesc(&src);
+    const float sw = float(src.Width), sh = float(src.Height);
+    const bool upscaling = vp.Width > sw || vp.Height > sh, shrinking = vp.Width < sw || vp.Height < sh;
+    ID3D11PixelShader* ps = psCopy_.Get();
+    ID3D11SamplerState* sampler = linear_.Get();
+    SetParams(sw, sh, vp.Width, vp.Height);
+
+    const bool fancy = cur_.scaling == Scaling::Enhanced || cur_.scaling == Scaling::Neural;
+    if (fancy && (neuralOn_ || !shrinking) && psUpscale_ && psSharpen_ && psShrink_) {
+        if (upscaling || shrinking) {
+            const UINT w = UINT(vp.Width), h = UINT(vp.Height);
+            if (w != scaledW_ || h != scaledH_) {
+                D3D11_TEXTURE2D_DESC d{};
+                converted_->GetDesc(&d);
+                d.Width = w;
+                d.Height = h;
+                scaledSrv_.Reset();
+                scaledRtv_.Reset();
+                if (SUCCEEDED(dev_->CreateTexture2D(&d, nullptr, scaled_.ReleaseAndGetAddressOf()))) {
+                    dev_->CreateShaderResourceView(scaled_.Get(), nullptr, &scaledSrv_);
+                    dev_->CreateRenderTargetView(scaled_.Get(), nullptr, &scaledRtv_);
+                }
+                scaledW_ = w;
+                scaledH_ = h;
+            }
+            if (scaledSrv_ && scaledRtv_) {
+                DrawPass(scaledRtv_.Get(), {0, 0, vp.Width, vp.Height, 0, 1},
+                         upscaling ? psUpscale_.Get() : psShrink_.Get(), video, nullptr, sampler);
+                video = scaledSrv_.Get();
+                SetParams(vp.Width, vp.Height, vp.Width, vp.Height);
+            }
+        }
+        ps = psSharpen_.Get();
+    } else if (cur_.scaling == Scaling::Pixel) {
+        sampler = point_.Get();
+    } else if (cur_.scaling != Scaling::Smooth && upscaling) {
+        ps = psBicubic_.Get();
+    }
+    DrawPass(rtv_.Get(), vp, ps, video, nullptr, sampler);
+}
+
+// ---------------------------------------------------------------- neural scaling
+
+// Brings the network's doubled picture to the chosen resolution, so generating
+// frames and drawing don't work on more pixels than anyone will see.
+void Renderer::FitNeural(double now) {
+    UINT w = texW_ * 2, h = texH_ * 2;
+    if (cur_.aiHeight) {
+        h = std::min(h, UINT(cur_.aiHeight));
+        w = std::min(w, (texW_ * h / texH_ + 1) & ~1u);
+    } else {
+        const D3D11_VIEWPORT vp = VideoArea();
+        w = std::min(w, UINT(vp.Width));
+        h = std::min(h, UINT(vp.Height));
+    }
+    if (w != wishW_ || h != wishH_) {
+        wishW_ = w;
+        wishH_ = h;
+        wishSince_ = now;
+    }
+    // While the window is being dragged, keep the old size until it settles.
+    if ((w != fitW_ || h != fitH_) && (!fitW_ || now - wishSince_ > 0.25)) {
+        fitW_ = w;
+        fitH_ = h;
+        fitted_.Reset();
+        fittedSrv_.Reset();
+        fittedRtv_.Reset();
+        if (w < texW_ * 2 || h < texH_ * 2) {
+            D3D11_TEXTURE2D_DESC d{};
+            converted_->GetDesc(&d);
+            d.Width = w;
+            d.Height = h;
+            if (SUCCEEDED(dev_->CreateTexture2D(&d, nullptr, &fitted_))) {
+                dev_->CreateShaderResourceView(fitted_.Get(), nullptr, &fittedSrv_);
+                dev_->CreateRenderTargetView(fitted_.Get(), nullptr, &fittedRtv_);
+            }
+        }
+        Log(L"neural: output %ux%u", w, h);
+    }
+    if (!fittedSrv_ || !fittedRtv_ || !psShrink_) return;  // using the doubled picture as it is
+    SetParams(float(texW_ * 2), float(texH_ * 2), float(fitW_), float(fitH_));
+    DrawPass(fittedRtv_.Get(), {0, 0, float(fitW_), float(fitH_), 0, 1}, psShrink_.Get(), pictureSrv_, nullptr,
+             linear_.Get());
+    picture_ = fitted_.Get();
+    pictureSrv_ = fittedSrv_.Get();
+}
+
+// Picks what to show for the current video frame. The network runs once per
+// video frame, so generated frames are made from the cleaned-up picture.
+void Renderer::UpdatePicture(double now, bool newFrame) {
+    const bool chosen = cur_.scaling == Scaling::Neural;
+    if (!chosen) neuralTooSlow_ = false;  // picking it again is a fresh try
+    if (chosen && !neural_.Ready() && !neuralFailed_) {
+        neuralFailed_ = !neural_.Init(dev_.Get(), ctx_.Get());
+        if (neuralFailed_) ShowOsd(L"This graphics card can't do AI scaling");
+    }
+    // Pointless in a small window, and 1440p+ sources are sharp enough (and very slow).
+    const D3D11_VIEWPORT vp = VideoArea();
+    const bool want = chosen && hasVideo_ && neural_.Ready() && !neuralTooSlow_ && texH_ <= 1200 &&
+                      vp.Width >= texW_ && vp.Height >= texH_;
+    if (want && neuralOn_ && neural_.Ms() > 500.0f / std::max(sourceFps_, 30.0f) && now > neuralSince_ + 2) {
+        neuralTooSlow_ = true;
+        ShowOsd(L"AI scaling is too slow on this graphics card, using Enhanced");
+        Log(L"neural: %.1f ms per frame is too slow", neural_.Ms());
+    }
+    const bool on = want && !neuralTooSlow_;
+    if (!newFrame && on == neuralOn_ && picture_) {
+        // Nothing new, but the chosen resolution may have changed while the picture stands still.
+        if (on && !smoothActive_) {
+            picture_ = neural_.Result();
+            pictureSrv_ = neural_.ResultSrv();
+            FitNeural(now);
+        }
+        return;
+    }
+    if (on && !neuralOn_) neuralSince_ = now;
+    neuralOn_ = on;
+    picture_ = on ? neural_.Run(convertedSrv_.Get(), texW_, texH_) : converted_.Get();
+    pictureSrv_ = on ? neural_.ResultSrv() : convertedSrv_.Get();
+    if (!picture_) {  // out of video memory, most likely
+        Log(L"neural: couldn't run at %ux%u", texW_, texH_);
+        neuralTooSlow_ = true;
+        neuralOn_ = false;
+        picture_ = converted_.Get();
+        pictureSrv_ = convertedSrv_.Get();
+    }
+    if (neuralOn_) FitNeural(now);
+}
+
+void Renderer::Draw(float osdAlpha, double now) {
     if (!rtv_) return;
+    ID3D11ShaderResourceView* video = smoothActive_ ? SmoothPicture(now) : pictureSrv_;
     const float black[4] = {0, 0, 0, 1};
     ctx_->ClearRenderTargetView(rtv_.Get(), black);
 
-    if (hasVideo_) {
-        float x = 0, y = 0, w = float(bbW_), h = float(bbH_);
-        if (cur_.keepAspect) {
-            float s = std::min(w / texW_, h / texH_);
-            float vw = std::round(texW_ * s), vh = std::round(texH_ * s);
-            x = std::floor((w - vw) / 2);
-            y = std::floor((h - vh) / 2);
-            w = vw;
-            h = vh;
-        }
-        const bool upscaling = w > texW_ || h > texH_;
-        ID3D11PixelShader* ps = psCopy_.Get();
-        ID3D11SamplerState* sampler = linear_.Get();
-        if (cur_.scaling == Scaling::Pixel) sampler = point_.Get();
-        else if (cur_.scaling == Scaling::Sharp && upscaling) ps = psBicubic_.Get();
-        DrawPass(rtv_.Get(), {x, y, w, h, 0, 1}, ps, convertedSrv_.Get(), nullptr, sampler);
-    }
+    if (hasVideo_ && video) DrawVideo(video, VideoArea());
 
     DrawOverlay(osdAlpha);
 
-    const UINT flags = (cur_.tearing && tearingSupported_) ? DXGI_PRESENT_ALLOW_TEARING : 0;
-    HRESULT hr = swap_->Present(0, flags);
+    // Generated frames go out one per refresh; otherwise show it right away.
+    const UINT flags = (cur_.tearing && tearingSupported_ && !smoothActive_) ? DXGI_PRESENT_ALLOW_TEARING : 0;
+    HRESULT hr = swap_->Present(smoothActive_ && !vblank_ ? refreshDivider_ : 0, flags);
+    ++drawCount_;
+    if (hr == DXGI_STATUS_OCCLUDED && smoothActive_) Sleep(10);  // minimized: nothing paces us
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) RecoverDevice();
+}
+
+// ---------------------------------------------------------------- smooth motion
+
+double Renderer::RefreshPeriod() const {
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    if (GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &mi) &&
+        EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1)
+        return 1.0 / dm.dmDisplayFrequency;
+    return 1.0 / 60;
+}
+
+// Finds the monitor the window is on, to wait for its refreshes ourselves.
+// Letting Windows pace us isn't reliable: with several monitors it may go by a
+// faster one, and it can let dozens of pictures pile up (a quarter of a second)
+// before showing them in bursts.
+void Renderer::FollowMonitor() {
+    vblank_.Reset();
+    shortWaits_ = 0;
+    ComPtr<IDXGIFactory1> factory;
+    ComPtr<IDXGIAdapter1> adapter;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return;
+    for (UINT a = 0; !vblank_ && factory->EnumAdapters1(a, adapter.ReleaseAndGetAddressOf()) == S_OK; ++a) {
+        ComPtr<IDXGIOutput> output;
+        for (UINT o = 0; adapter->EnumOutputs(o, output.ReleaseAndGetAddressOf()) == S_OK; ++o) {
+            DXGI_OUTPUT_DESC d{};
+            if (SUCCEEDED(output->GetDesc(&d)) && d.Monitor == monitor_) {
+                vblank_ = output;
+                break;
+            }
+        }
+    }
+    if (!vblank_) Log(L"smooth: this monitor can't be followed, leaving the pace to Windows");
+}
+
+// Waits until it's time to draw the next picture.
+void Renderer::WaitForRefresh() {
+    WaitForSingleObject(swapReady_, 100);
+    if (!vblank_) return;
+    const double before = Now();
+    for (UINT i = 0; vblank_ && i < refreshDivider_; ++i)
+        if (FAILED(vblank_->WaitForVBlank())) vblank_.Reset();
+    // A monitor that's asleep may not make us wait at all.
+    shortWaits_ = Now() - before < 0.0002 ? shortWaits_ + 1 : 0;
+    if (shortWaits_ > 5) Sleep(DWORD(refresh_ * refreshDivider_ * 1000));
+}
+
+void Renderer::TakeFrame(const Frame& f, double now) {
+    bool duplicate = false;
+    if (!Upload(f, smoothOn_ || cur_.scaling == Scaling::Neural ? &duplicate : nullptr)) return;
+    hasVideo_ = true;
+    if (!duplicate) {
+        ++frameCount_;
+        UpdatePicture(now, true);
+    }
+    stillPicture_ = duplicate;
+    const bool newRate = f.fps != sourceFps_;
+    sourceFps_ = f.fps;
+    if (!smoothOn_) return;
+    if (newRate || pacerStale_) pacer_.ResetSource(1.0 / f.fps);
+    pacerStale_ = false;
+    lastFrameTime_ = Seconds(f.time);
+    const double time = pacer_.OnFrame(lastFrameTime_, duplicate);
+    if (duplicate) ++smoothStats_.repeats;
+    else QueueFrame(time);
+}
+
+void Renderer::QueueFrame(double time) {
+    if (!smoothActive_) queue_.clear();  // only the newest matters until we start
+    D3D11_TEXTURE2D_DESC want{}, have{};
+    picture_->GetDesc(&want);
+    Queued q;
+    q.time = time;
+    if (queue_.size() >= 4) {  // fell behind: drop the oldest
+        q.tex = std::move(queue_.front().tex);
+        queue_.pop_front();
+        ++smoothStats_.dropped;
+    } else if (!spare_.empty()) {
+        q.tex = std::move(spare_.back());
+        spare_.pop_back();
+    }
+    if (q.tex) q.tex->GetDesc(&have);
+    if (have.Width != want.Width || have.Height != want.Height || have.Format != want.Format) {
+        want.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(dev_->CreateTexture2D(&want, nullptr, q.tex.ReleaseAndGetAddressOf()))) return;
+    }
+    ctx_->CopyResource(q.tex.Get(), picture_);
+    queue_.push_back(std::move(q));
+}
+
+// A line in the log every ten seconds, to see afterwards how it went.
+void Renderer::CountSmooth(double now) {
+    SmoothStats& s = smoothStats_;
+    if (!s.since) s.since = now;
+    if (s.lastDraw) {
+        const UINT missed = UINT(std::max(0L, std::lround((now - s.lastDraw) / pacer_.OutputPeriod()) - 1));
+        s.missed += missed;
+        missedLately_ += missed;
+    }
+    s.lastDraw = now;
+    ++s.drawn;
+    s.rateMin = std::min(s.rateMin, 1 / pacer_.ContentPeriod());
+    s.rateMax = std::max(s.rateMax, 1 / pacer_.ContentPeriod());
+    if (now - s.since < 10) return;
+    Log(L"smooth: game %.0f-%.0f fps, %.1f shown, %u missed, %u late, %u repeats, %u dropped | GPU: motion %.2f, "
+        L"draw %.2f, AI %.2f ms%s | delay %.1f ms",
+        s.rateMin, s.rateMax, s.drawn / (now - s.since), s.missed, s.late, s.repeats, s.dropped, gen_.FlowMs(),
+        gen_.WarpMs(), neuralOn_ ? neural_.Ms() : 0.0f, gen_.Fast() ? L" (fast)" : L"", pacer_.Delay() * 1000);
+    s = SmoothStats();
+    s.since = s.lastDraw = now;
+}
+
+void Renderer::StopSmooth() {
+    smoothActive_ = false;
+    smoothStats_ = SmoothStats();
+    pictureDelay_ = 0;
+    vblank_.Reset();
+    gen_.Reset();
+    queue_.clear();
+}
+
+// Decides whether generating frames makes sense right now, and how hard to work.
+void Renderer::UpdateSmooth(double now) {
+    if (cur_.smooth != smoothOn_) {
+        smoothOn_ = cur_.smooth;
+        smoothTooSlow_ = false;
+        refreshDivider_ = 1;
+        pacerStale_ = true;
+        lastRows_.clear();
+        StopSmooth();
+        if (smoothOn_ && !gen_.Ready() && !(swapReady_ && gen_.Init(dev_.Get(), ctx_.Get())))
+            ShowOsd(L"This graphics card can't do smooth motion");
+        gen_.SetFast(false);
+        checkAt_ = 0;
+    }
+    if (!smoothOn_) return;
+
+    if (now >= checkAt_) {
+        checkAt_ = now + 2;
+        const double refresh = RefreshPeriod();  // the window may have moved to another monitor
+        const HMONITOR monitor = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+        if (refresh != refresh_ || monitor != monitor_) {
+            refresh_ = refresh;
+            monitor_ = monitor;
+            StopSmooth();
+        }
+        // Too much work for this GPU? Step down until it fits.
+        const double busy = (std::max(gen_.FlowMs(), neuralOn_ ? neural_.Ms() : 0) + gen_.WarpMs()) / 1000, budget = refresh_ * refreshDivider_ * 0.9;
+        // GPUs clock down while there's little to do, and everything takes longer
+        // then, so a high number alone proves nothing. Nor does a hiccup at the start.
+        struggles_ = smoothActive_ && busy > budget && missedLately_ >= 5 ? struggles_ + 1 : 0;
+        missedLately_ = 0;
+        if (struggles_ >= 2) {
+            struggles_ = 0;
+            if (!gen_.Fast()) {
+                gen_.SetFast(true);
+            } else if (refreshDivider_ == 1) {
+                refreshDivider_ = 2;
+                StopSmooth();
+            } else {
+                smoothTooSlow_ = true;
+                ShowOsd(L"This graphics card is too slow for smooth motion");
+            }
+            Log(L"smooth: %.1f ms per refresh is over budget (%.1f ms): %s", busy * 1000, budget * 1000,
+                smoothTooSlow_ ? L"giving up" : refreshDivider_ == 2 ? L"every other refresh" : L"fast mode");
+        }
+    }
+    // Worth it only if the monitor can show clearly more than the game sends.
+    const double out = refresh_ * refreshDivider_;
+    const bool want = gen_.Ready() && !smoothTooSlow_ && hasVideo_ && now - lastFrameTime_ < 0.5 &&
+                      pacer_.ContentPeriod() > out * 1.2;
+    if (want && !smoothActive_) {
+        smoothActive_ = true;
+        FollowMonitor();
+        pacer_.ResetOutput(out);
+        Log(L"smooth: on, %.0f fps game -> %.0f fps", 1 / pacer_.ContentPeriod(), 1 / out);
+    } else if (!want && smoothActive_) {
+        Log(L"smooth: idle");
+        StopSmooth();
+    }
+}
+
+// The picture for this refresh.
+ID3D11ShaderResourceView* Renderer::SmoothPicture(double now) {
+    // The neural network runs when a frame arrives; with one refresh of slack the
+    // motion search always lands on a later one, so the two never pile up.
+    pacer_.SetSlack(neuralOn_ ? pacer_.OutputPeriod() : 0);
+    const double show = pacer_.OnRefresh(now);
+    pictureDelay_ = float(pacer_.Delay());
+    CountSmooth(now);
+    while (!queue_.empty() && (!gen_.HasPair() || show >= timeB_)) {
+        Queued q = std::move(queue_.front());
+        queue_.pop_front();
+        const bool skip = !queue_.empty() && show >= q.time;  // already past this one too
+        if (!gen_.Push(q.tex.Get(), !skip)) {
+            smoothTooSlow_ = true;  // out of video memory, most likely
+            return pictureSrv_;
+        }
+        // After a hitch or a still scene, the new motion belongs to the last moment only.
+        timeA_ = std::max(timeB_, q.time - pacer_.ContentPeriod() * 1.1);
+        timeB_ = q.time;
+        spare_.push_back(std::move(q.tex));
+    }
+    if (!gen_.HasPair()) return pictureSrv_;
+    if (show > timeB_ + 0.001 && !stillPicture_) ++smoothStats_.late;
+    double phase = std::clamp((show - timeA_) / std::max(timeB_ - timeA_, 1e-4), 0.0, 1.0);
+    if (phase < 0.06) phase = 0;  // close enough to a real frame: show the real one
+    if (phase > 0.94) phase = 1;
+    return gen_.Render(float(phase));
 }
 
 // ---------------------------------------------------------------- overlay (Direct2D)
@@ -593,6 +1039,8 @@ void Renderer::DrawBar() {
                 on = ui.muted;
                 break;
             case UiId::Screenshot: glyph = Glyph::Camera; break;
+            case UiId::Record: glyph = L"\xE7C8"; on = ui.recording; break;
+            case UiId::Smooth: glyph = L"\xEC4A"; on = ui.smooth; break;  // speedometer
             case UiId::Stats: glyph = Glyph::Info; on = ui.stats; break;
             case UiId::Pin: glyph = Glyph::Pin; on = ui.onTop; break;
             case UiId::Settings: glyph = Glyph::Settings; break;
@@ -624,18 +1072,47 @@ void Renderer::DrawBar() {
 void Renderer::DrawStats() {
     std::wstring text = cur_.ui.statsText;
     if (hasVideo_) {
-        wchar_t line[128];
-        swprintf_s(line, L"\nShowing %.1f fps  ·  %s scaling%s", fps_,
-                   cur_.scaling == Scaling::Sharp ? L"sharp" : cur_.scaling == Scaling::Smooth ? L"smooth" : L"pixel",
-                   cur_.tearing && tearingSupported_ ? L"  ·  tearing on" : L"");
+        static const wchar_t* const kScaling[] = {L"sharp", L"smooth", L"pixel", L"enhanced", L"enhanced"};
+        wchar_t line[160];
+        swprintf_s(line, L"\nShowing %.1f fps  ·  %s scaling%s", smoothActive_ ? drawFps_ : fps_,
+                   neuralOn_ ? L"AI" : kScaling[int(cur_.scaling)],
+                   cur_.tearing && tearingSupported_ && !smoothActive_ ? L"  ·  tearing on" : L"");
         text += line;
+        if (neuralOn_) {
+            swprintf_s(line, L"\nAI scaling: %u×%u → %u×%u, GPU %.1f ms", texW_, texH_, fitW_, fitH_,
+                       neural_.Ms());
+            text += line;
+        } else if (cur_.scaling == Scaling::Neural) {
+            text += neuralFailed_    ? L"\nAI scaling: not supported by this GPU"
+                    : neuralTooSlow_ ? L"\nAI scaling: this GPU is too slow"
+                                     : L"\nAI scaling: idle, the window is smaller than the video";
+        }
+        if (smoothActive_) {
+            swprintf_s(line, L"\nSmooth motion: %.0f → %.0f fps  ·  +%.0f ms delay  ·  GPU %.1f ms%s", fps_, drawFps_,
+                       pacer_.Delay() * 1000, gen_.FlowMs() + gen_.WarpMs(), gen_.Fast() ? L" (fast)" : L"");
+            text += line;
+        } else if (smoothOn_) {
+            swprintf_s(line, L"\nSmooth motion: %s",
+                       !gen_.Ready()    ? L"not supported by this GPU"
+                       : smoothTooSlow_ ? L"this GPU is too slow"
+                                        : L"idle, the game already matches this monitor");
+            text += line;
+        }
     }
     DrawPill(text, smallFmt_.Get(), float(bbW_) - 16 * scale_, 16 * scale_, 1.0f, true);
 }
 
+// A red dot with the time, in the corner. It isn't in the recording.
+void Renderer::DrawRecording() {
+    const float s = scale_;
+    DrawPill(L"     " + cur_.ui.recordText, smallFmt_.Get(), 16 * s, 16 * s, 1.0f, false);
+    brush_->SetColor(kAccent);
+    d2dTarget_->FillEllipse({{34 * s, 16 * s + 7 * s + 8 * s}, 5 * s, 5 * s}, brush_.Get());
+}
+
 void Renderer::DrawOverlay(float osdAlpha) {
-    const bool showBar = barAlpha_ > 0.01f, showStats = cur_.ui.stats;
-    if (!d2dTarget_ || (hasVideo_ && !showBar && !showStats && osdAlpha <= 0)) return;
+    const bool showBar = barAlpha_ > 0.01f, showStats = cur_.ui.stats, recording = cur_.ui.recording;
+    if (!d2dTarget_ || (hasVideo_ && !showBar && !showStats && !recording && osdAlpha <= 0)) return;
     const float s = scale_, W = float(bbW_), H = float(bbH_);
     d2dTarget_->BeginDraw();
 
@@ -646,7 +1123,8 @@ void Renderer::DrawOverlay(float osdAlpha) {
         DrawText(cur_.sub, bodyFmt_.Get(), 48 * s, mid + 20 * s, W - 48 * s, mid + 100 * s, White(0.55f));
     }
     if (showStats) DrawStats();
-    if (osdAlpha > 0) DrawPill(cur_.osd, osdFmt_.Get(), 16 * s, 16 * s, osdAlpha, false);
+    if (recording) DrawRecording();
+    if (osdAlpha > 0) DrawPill(cur_.osd, osdFmt_.Get(), 16 * s, (recording ? 56 : 16) * s, osdAlpha, false);
     if (showBar) DrawBar();
 
     if (d2dTarget_->EndDraw() == D2DERR_RECREATE_TARGET) {
@@ -671,40 +1149,46 @@ void Renderer::SaveScreenshot() {
         if (SUCCEEDED(dev_->CreateTexture2D(&d, nullptr, &staging))) {
             ctx_->CopyResource(staging.Get(), converted_.Get());
             if (SUCCEEDED(ctx_->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
-                SYSTEMTIME t;
-                GetLocalTime(&t);
-                wchar_t name[64];
-                swprintf_s(name, L"\\CapView %04u-%02u-%02u %02u.%02u.%02u.png", t.wYear, t.wMonth, t.wDay, t.wHour,
-                           t.wMinute, t.wSecond);
-                const std::wstring path = ScreenshotDir() + name;
-
-                ComPtr<IWICImagingFactory> wic;
-                ComPtr<IWICStream> stream;
-                ComPtr<IWICBitmapEncoder> encoder;
-                ComPtr<IWICBitmapFrameEncode> frame;
-                WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
-                HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
-                                              IID_PPV_ARGS(&wic));
-                if (SUCCEEDED(hr)) hr = wic->CreateStream(&stream);
-                if (SUCCEEDED(hr)) hr = stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE);
-                if (SUCCEEDED(hr)) hr = wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder);
-                if (SUCCEEDED(hr)) hr = encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache);
-                if (SUCCEEDED(hr)) hr = encoder->CreateNewFrame(&frame, nullptr);
-                if (SUCCEEDED(hr)) hr = frame->Initialize(nullptr);
-                if (SUCCEEDED(hr)) hr = frame->SetSize(d.Width, d.Height);
-                if (SUCCEEDED(hr)) hr = frame->SetPixelFormat(&format);
-                if (SUCCEEDED(hr))
-                    hr = frame->WritePixels(d.Height, mapped.RowPitch, mapped.RowPitch * d.Height,
-                                            static_cast<BYTE*>(mapped.pData));
-                if (SUCCEEDED(hr)) hr = frame->Commit();
-                if (SUCCEEDED(hr)) hr = encoder->Commit();
+                std::vector<BYTE> pixels(size_t(mapped.RowPitch) * d.Height);
+                memcpy(pixels.data(), mapped.pData, pixels.size());
                 ctx_->Unmap(staging.Get(), 0);
-                if (SUCCEEDED(hr)) message = L"Screenshot saved to Pictures › CapView";
-                Log(L"screenshot: %s hr=0x%08X", path.c_str(), hr);
+                // Compressing takes a while; keep the picture moving meanwhile.
+                if (screenshotThread_.joinable()) screenshotThread_.join();
+                screenshotThread_ = std::thread([this, pixels = std::move(pixels), w = d.Width, h = d.Height,
+                                                 pitch = mapped.RowPitch] { WriteScreenshot(pixels, w, h, pitch); });
+                return;
             }
         }
     }
     ShowOsd(message);
+}
+
+void Renderer::WriteScreenshot(const std::vector<BYTE>& pixels, UINT w, UINT h, UINT pitch) {
+    const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+    const std::wstring path = ScreenshotDir() + TimedName() + L".png";
+    HRESULT hr;
+    {
+        ComPtr<IWICImagingFactory> wic;
+        ComPtr<IWICStream> stream;
+        ComPtr<IWICBitmapEncoder> encoder;
+        ComPtr<IWICBitmapFrameEncode> frame;
+        WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
+        hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic));
+        if (SUCCEEDED(hr)) hr = wic->CreateStream(&stream);
+        if (SUCCEEDED(hr)) hr = stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE);
+        if (SUCCEEDED(hr)) hr = wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder);
+        if (SUCCEEDED(hr)) hr = encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache);
+        if (SUCCEEDED(hr)) hr = encoder->CreateNewFrame(&frame, nullptr);
+        if (SUCCEEDED(hr)) hr = frame->Initialize(nullptr);
+        if (SUCCEEDED(hr)) hr = frame->SetSize(w, h);
+        if (SUCCEEDED(hr)) hr = frame->SetPixelFormat(&format);
+        if (SUCCEEDED(hr)) hr = frame->WritePixels(h, pitch, UINT(pixels.size()), const_cast<BYTE*>(pixels.data()));
+        if (SUCCEEDED(hr)) hr = frame->Commit();
+        if (SUCCEEDED(hr)) hr = encoder->Commit();
+    }
+    if (com) CoUninitialize();
+    Log(L"screenshot: %s hr=0x%08X", path.c_str(), hr);
+    ShowOsd(SUCCEEDED(hr) ? L"Screenshot saved to Pictures › CapView" : L"Screenshot failed (see log)");
 }
 
 // ---------------------------------------------------------------- render loop
@@ -718,8 +1202,13 @@ void Renderer::Run() {
     while (!stop_) {
         const float barTarget = cur_.ui.barVisible ? 1.0f : 0.0f;
         const bool animating = cur_.osdUntil || barAlpha_ != barTarget;
-        WaitForSingleObject(wake_, animating ? 15 : INFINITE);
+        if (smoothActive_) {  // next monitor refresh
+            WaitForRefresh();
+        } else {
+            WaitForSingleObject(wake_, animating ? 15 : INFINITE);
+        }
         if (stop_) break;
+        const double precise = Now();
 
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -743,23 +1232,27 @@ void Renderer::Run() {
             if (FAILED(hr)) Log(L"render: ResizeBuffers failed, hr=0x%08X", hr);
             CreateSizeDependent();
         }
-        if (cur_.clear) hasVideo_ = false;
+        if (cur_.clear) {
+            hasVideo_ = false;
+            StopSmooth();
+        }
         if (cur_.frame.sample) {
-            if (Upload(cur_.frame)) {
-                hasVideo_ = true;
-                ++frameCount_;
-            }
+            TakeFrame(cur_.frame, precise);
             cur_.frame = Frame{};  // hand the buffer back to the capture pipeline asap
         }
         if (now - fpsStart_ >= 1000) {
             fps_ = frameCount_ * 1000.0f / float(now - fpsStart_);
-            frameCount_ = 0;
+            drawFps_ = drawCount_ * 1000.0f / float(now - fpsStart_);
+            frameCount_ = drawCount_ = 0;
             fpsStart_ = now;
         }
-        Draw(osdAlpha);
+        if (hasVideo_) UpdatePicture(precise, false);
+        UpdateSmooth(precise);
+        Draw(osdAlpha, precise);
         if (cur_.screenshot) SaveScreenshot();
     }
 
+    if (screenshotThread_.joinable()) screenshotThread_.join();
     if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
     CoUninitialize();
 }

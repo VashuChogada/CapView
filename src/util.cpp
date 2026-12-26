@@ -33,6 +33,21 @@ std::wstring ScreenshotDir() {
     return dir;
 }
 
+std::wstring RecordingDir() {
+    std::wstring dir = KnownFolder(FOLDERID_Videos) + L"\\CapView";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir;
+}
+
+std::wstring TimedName() {
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    wchar_t name[64];
+    swprintf_s(name, L"\\CapView %04u-%02u-%02u %02u.%02u.%02u", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute,
+               t.wSecond);
+    return name;
+}
+
 std::wstring LogPath() { return g_logPath; }
 
 const wchar_t* PixFmtName(PixFmt f) {

@@ -1,5 +1,6 @@
 #pragma once
 #include "common.h"
+#include "recorder.h"
 #include <mfidl.h>
 #include <mfreadwrite.h>
 #include <thread>
@@ -14,6 +15,9 @@ struct Frame {
     UINT32 nominalRange = 0;  // MFNominalRange, 0 = unknown
     UINT32 yuvMatrix = 0;     // MFVideoTransferMatrix, 0 = unknown
     bool mjpegSource = false;
+    bool hdMatrix = false;    // this card sends BT.709, whatever the JPEG standard says
+    float fps = 60;     // what the card promises
+    LONGLONG time = 0;  // QueryPerformanceCounter when it arrived
 };
 
 enum class VideoState { Searching, Opening, Running, Busy, Blocked, Error };
@@ -30,9 +34,10 @@ public:
         VideoMode mode;
         std::vector<VideoMode> modes;
         HRESULT lastError = S_OK;
+        bool recordable = false;  // the card's own pictures pass through our hands
     };
 
-    void Start(FrameFn onFrame, HWND notifyWnd, UINT notifyMsg);
+    void Start(FrameFn onFrame, Recorder* recorder, HWND notifyWnd, UINT notifyMsg);
     void Stop();
     // L"" means automatic for both.
     void Select(const std::wstring& device, const std::wstring& modeKey);
@@ -49,6 +54,7 @@ private:
     void InterruptSource();
 
     FrameFn onFrame_;
+    Recorder* recorder_ = nullptr;
     HWND notifyWnd_ = nullptr;
     UINT notifyMsg_ = 0;
     std::thread thread_;
