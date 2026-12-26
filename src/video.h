@@ -14,6 +14,7 @@ struct Frame {
     UINT32 nominalRange = 0;  // MFNominalRange, 0 = unknown
     UINT32 yuvMatrix = 0;     // MFVideoTransferMatrix, 0 = unknown
     bool mjpegSource = false;
+    bool hdMatrix = false;    // this card sends BT.709, whatever the JPEG standard says
     float fps = 60;     // what the card promises
     LONGLONG time = 0;  // QueryPerformanceCounter when it arrived
 };

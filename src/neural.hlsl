@@ -40,6 +40,40 @@ float Luma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
 // lets the network tell block edges from real ones.
 float Grid(int x) { return cos(6.2831853 * ((x & 7) + 0.5) / 8); }
 
+#ifdef LAST
+// Fine even texture (road, grass, cloth) looks much like compression noise, and
+// the network takes half of it away. About half of what it takes there is real,
+// but none of it near edges and text, where JPEG's noise gathers. So some is
+// given back, only where the surroundings are textured without a strong edge.
+float Grain(int2 p, int2 maxP, float luma[9], float cleaned) {
+    static const int2 kRing[8] = {int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1), int2(1, 1), int2(-1, -1), int2(1, -1), int2(-1, 1)};
+    float lo = luma[4], hi = luma[4], sum = 0, square = 0;
+    int i;
+    [unroll] for (i = 0; i < 9; ++i) {
+        lo = min(lo, luma[i]);
+        hi = max(hi, luma[i]);
+        sum += luma[i];
+        square += luma[i] * luma[i];
+    }
+    [unroll] for (i = 0; i < 24; ++i) {
+        static const int kReach[3] = {3, 7, 12};
+        float y = Luma(color.Load(int3(clamp(p + kRing[i & 7] * kReach[i >> 3], int2(0, 0), maxP), 0)).rgb);
+        lo = min(lo, y);
+        hi = max(hi, y);
+        if (i < 8) {
+            sum += y;
+            square += y * y;
+        }
+    }
+    float rough = sqrt(max(square / 17 - sum * sum / 289, 0));
+    float even = 1 - smoothstep(3.5, 6, (hi - lo) / max(rough, 0.004));  // an edge stands out from the rest
+    // Strong texture survives the network by itself.
+    float keep = smoothstep(0.005, 0.013, rough) * (1 - 0.6 * smoothstep(0.02, 0.05, rough));
+    keep *= even * (1 - smoothstep(0.3, 0.5, hi - lo));
+    return clamp(luma[4] - cleaned, -0.08, 0.08) * keep * 0.75;
+}
+#endif
+
 [numthreads(8, 8, 1)] void CSNet(uint3 id : SV_DispatchThreadID) {
     uint w, h;
     color.GetDimensions(w, h);
@@ -76,10 +110,17 @@ float Grid(int x) { return cos(6.2831853 * ((x & 7) + 0.5) / 8); }
         near[n] = color.Load(int3(clamp(p + int2(n % 3, n / 3) - 1, int2(0, 0), maxP), 0)).rgb;
         luma[n] = Luma(near[n]);
     }
-    [unroll] for (int s = 0; s < 4; ++s) {
+    int s;
+    float clean[4];
+    [unroll] for (s = 0; s < 4; ++s) {
         int2 side = int2(s & 1, s >> 1) * 2 - 1;  // which quarter of the pixel
         int nx = 4 + side.x, ny = 4 + side.y * 3, nd = nx + side.y * 3;
-        float y = saturate(0.5625 * luma[4] + 0.1875 * (luma[nx] + luma[ny]) + 0.0625 * luma[nd] + sum[0][s]);
+        clean[s] = 0.5625 * luma[4] + 0.1875 * (luma[nx] + luma[ny]) + 0.0625 * luma[nd] + sum[0][s];
+    }
+    float grain = Grain(p, maxP, luma, (clean[0] + clean[1] + clean[2] + clean[3]) * 0.25);
+    [unroll] for (s = 0; s < 4; ++s) {
+        int2 side = int2(s & 1, s >> 1) * 2 - 1;
+        float y = saturate(clean[s] + grain);
         float3 tint = 0;
         float total = 0;
         [unroll] for (n = 0; n < 9; ++n) {

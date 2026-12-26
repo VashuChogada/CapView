@@ -554,9 +554,9 @@ bool Renderer::Upload(const Frame& f, bool* duplicate) {
     const bool full = f.nominalRange == MFNominalRange_0_255     ? true
                       : f.nominalRange == MFNominalRange_16_235 ? false
                                                                 : f.mjpegSource;
-    const bool bt709 = f.yuvMatrix == MFVideoTransferMatrix_BT709  ? true
-                       : f.yuvMatrix == MFVideoTransferMatrix_BT601 ? false
-                                                                    : (!f.mjpegSource && f.height >= 720);
+    const bool bt709 = f.hdMatrix || f.yuvMatrix == MFVideoTransferMatrix_BT709 ? true
+                       : f.yuvMatrix == MFVideoTransferMatrix_BT601                ? false
+                                                                                   : (!f.mjpegSource && f.height >= 720);
     ShaderParams p = {
         {full ? 0.0f : 16.0f / 255, full ? 1.0f : 255.0f / 219, 128.0f / 255, full ? 1.0f : 255.0f / 224},
         {bt709 ? 1.5748f : 1.402f, bt709 ? 0.187324f : 0.344136f, bt709 ? 0.468124f : 0.714136f,
@@ -745,7 +745,7 @@ void Renderer::Draw(float osdAlpha, double now) {
 
     // Generated frames go out one per refresh; otherwise show it right away.
     const UINT flags = (cur_.tearing && tearingSupported_ && !smoothActive_) ? DXGI_PRESENT_ALLOW_TEARING : 0;
-    HRESULT hr = swap_->Present(smoothActive_ ? refreshDivider_ : 0, flags);
+    HRESULT hr = swap_->Present(smoothActive_ && !vblank_ ? refreshDivider_ : 0, flags);
     ++drawCount_;
     if (hr == DXGI_STATUS_OCCLUDED && smoothActive_) Sleep(10);  // minimized: nothing paces us
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) RecoverDevice();
@@ -764,6 +764,34 @@ double Renderer::RefreshPeriod() const {
     return 1.0 / 60;
 }
 
+// Once smooth motion has run for a second: are we really getting a turn for
+// every refresh of our own monitor?
+void Renderer::CheckPace(double now) {
+    if (paceChecked_) return;
+    if (!paceCount_++) paceStart_ = now;
+    if (now - paceStart_ < 1) return;
+    paceChecked_ = true;
+    const double wanted = 1 / (refresh_ * refreshDivider_), got = (paceCount_ - 1) / (now - paceStart_);
+    if (std::abs(got / wanted - 1) < 0.04) return;
+    const HMONITOR monitor = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+    ComPtr<IDXGIFactory1> factory;
+    ComPtr<IDXGIAdapter1> adapter;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return;
+    for (UINT a = 0; !vblank_ && factory->EnumAdapters1(a, adapter.ReleaseAndGetAddressOf()) == S_OK; ++a) {
+        ComPtr<IDXGIOutput> output;
+        for (UINT o = 0; adapter->EnumOutputs(o, output.ReleaseAndGetAddressOf()) == S_OK; ++o) {
+            DXGI_OUTPUT_DESC d{};
+            if (SUCCEEDED(output->GetDesc(&d)) && d.Monitor == monitor) {
+                vblank_ = output;
+                break;
+            }
+        }
+    }
+    Log(L"smooth: Windows paces us at %.0f fps on a %.0f Hz monitor, %s", got, wanted,
+        vblank_ ? L"following the monitor instead" : L"and the monitor can't be followed");
+    if (vblank_) pacer_.ResetOutput(1 / wanted);
+}
+
 void Renderer::TakeFrame(const Frame& f, double now) {
     bool duplicate = false;
     if (!Upload(f, smoothOn_ || cur_.scaling == Scaling::Neural ? &duplicate : nullptr)) return;
@@ -772,6 +800,7 @@ void Renderer::TakeFrame(const Frame& f, double now) {
         ++frameCount_;
         UpdatePicture(now, true);
     }
+    stillPicture_ = duplicate;
     const bool newRate = f.fps != sourceFps_;
     sourceFps_ = f.fps;
     if (!smoothOn_) return;
@@ -779,7 +808,8 @@ void Renderer::TakeFrame(const Frame& f, double now) {
     pacerStale_ = false;
     lastFrameTime_ = Seconds(f.time);
     const double time = pacer_.OnFrame(lastFrameTime_, duplicate);
-    if (!duplicate) QueueFrame(time);
+    if (duplicate) ++smoothStats_.repeats;
+    else QueueFrame(time);
 }
 
 void Renderer::QueueFrame(double time) {
@@ -791,6 +821,7 @@ void Renderer::QueueFrame(double time) {
     if (queue_.size() >= 4) {  // fell behind: drop the oldest
         q.tex = std::move(queue_.front().tex);
         queue_.pop_front();
+        ++smoothStats_.dropped;
     } else if (!spare_.empty()) {
         q.tex = std::move(spare_.back());
         spare_.pop_back();
@@ -804,8 +835,35 @@ void Renderer::QueueFrame(double time) {
     queue_.push_back(std::move(q));
 }
 
+// A line in the log every ten seconds, to see afterwards how it went.
+void Renderer::CountSmooth(double now) {
+    SmoothStats& s = smoothStats_;
+    if (!s.since) s.since = now;
+    if (s.lastDraw) {
+        const UINT missed = UINT(std::max(0L, std::lround((now - s.lastDraw) / pacer_.OutputPeriod()) - 1));
+        s.missed += missed;
+        missedLately_ += missed;
+    }
+    s.lastDraw = now;
+    ++s.drawn;
+    s.rateMin = std::min(s.rateMin, 1 / pacer_.ContentPeriod());
+    s.rateMax = std::max(s.rateMax, 1 / pacer_.ContentPeriod());
+    if (now - s.since < 10) return;
+    Log(L"smooth: game %.0f-%.0f fps, %.1f shown, %u missed, %u late, %u repeats, %u dropped | GPU: motion %.2f, "
+        L"draw %.2f, AI %.2f ms%s | delay %.1f ms",
+        s.rateMin, s.rateMax, s.drawn / (now - s.since), s.missed, s.late, s.repeats, s.dropped, gen_.FlowMs(),
+        gen_.WarpMs(), neuralOn_ ? neural_.Ms() : 0.0f, gen_.Fast() ? L" (fast)" : L"", pacer_.Delay() * 1000);
+    s = SmoothStats();
+    s.since = s.lastDraw = now;
+}
+
 void Renderer::StopSmooth() {
     smoothActive_ = false;
+    smoothStats_ = SmoothStats();
+    pictureDelay_ = 0;
+    vblank_.Reset();
+    paceChecked_ = false;
+    paceCount_ = 0;
     gen_.Reset();
     queue_.clear();
 }
@@ -835,7 +893,12 @@ void Renderer::UpdateSmooth(double now) {
         }
         // Too much work for this GPU? Step down until it fits.
         const double busy = (std::max(gen_.FlowMs(), neuralOn_ ? neural_.Ms() : 0) + gen_.WarpMs()) / 1000, budget = refresh_ * refreshDivider_ * 0.9;
-        if (smoothActive_ && busy > budget) {
+        // GPUs clock down while there's little to do, and everything takes longer
+        // then, so a high number alone proves nothing. Nor does a hiccup at the start.
+        struggles_ = smoothActive_ && busy > budget && missedLately_ >= 5 ? struggles_ + 1 : 0;
+        missedLately_ = 0;
+        if (struggles_ >= 2) {
+            struggles_ = 0;
             if (!gen_.Fast()) {
                 gen_.SetFast(true);
             } else if (refreshDivider_ == 1) {
@@ -869,6 +932,8 @@ ID3D11ShaderResourceView* Renderer::SmoothPicture(double now) {
     // motion search always lands on a later one, so the two never pile up.
     pacer_.SetSlack(neuralOn_ ? pacer_.OutputPeriod() : 0);
     const double show = pacer_.OnRefresh(now);
+    pictureDelay_ = float(pacer_.Delay());
+    CountSmooth(now);
     while (!queue_.empty() && (!gen_.HasPair() || show >= timeB_)) {
         Queued q = std::move(queue_.front());
         queue_.pop_front();
@@ -883,6 +948,7 @@ ID3D11ShaderResourceView* Renderer::SmoothPicture(double now) {
         spare_.push_back(std::move(q.tex));
     }
     if (!gen_.HasPair()) return pictureSrv_;
+    if (show > timeB_ + 0.001 && !stillPicture_) ++smoothStats_.late;
     double phase = std::clamp((show - timeA_) / std::max(timeB_ - timeA_, 1e-4), 0.0, 1.0);
     if (phase < 0.06) phase = 0;  // close enough to a real frame: show the real one
     if (phase > 0.94) phase = 1;
@@ -1065,40 +1131,51 @@ void Renderer::SaveScreenshot() {
         if (SUCCEEDED(dev_->CreateTexture2D(&d, nullptr, &staging))) {
             ctx_->CopyResource(staging.Get(), converted_.Get());
             if (SUCCEEDED(ctx_->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
-                SYSTEMTIME t;
-                GetLocalTime(&t);
-                wchar_t name[64];
-                swprintf_s(name, L"\\CapView %04u-%02u-%02u %02u.%02u.%02u.png", t.wYear, t.wMonth, t.wDay, t.wHour,
-                           t.wMinute, t.wSecond);
-                const std::wstring path = ScreenshotDir() + name;
-
-                ComPtr<IWICImagingFactory> wic;
-                ComPtr<IWICStream> stream;
-                ComPtr<IWICBitmapEncoder> encoder;
-                ComPtr<IWICBitmapFrameEncode> frame;
-                WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
-                HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
-                                              IID_PPV_ARGS(&wic));
-                if (SUCCEEDED(hr)) hr = wic->CreateStream(&stream);
-                if (SUCCEEDED(hr)) hr = stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE);
-                if (SUCCEEDED(hr)) hr = wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder);
-                if (SUCCEEDED(hr)) hr = encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache);
-                if (SUCCEEDED(hr)) hr = encoder->CreateNewFrame(&frame, nullptr);
-                if (SUCCEEDED(hr)) hr = frame->Initialize(nullptr);
-                if (SUCCEEDED(hr)) hr = frame->SetSize(d.Width, d.Height);
-                if (SUCCEEDED(hr)) hr = frame->SetPixelFormat(&format);
-                if (SUCCEEDED(hr))
-                    hr = frame->WritePixels(d.Height, mapped.RowPitch, mapped.RowPitch * d.Height,
-                                            static_cast<BYTE*>(mapped.pData));
-                if (SUCCEEDED(hr)) hr = frame->Commit();
-                if (SUCCEEDED(hr)) hr = encoder->Commit();
+                std::vector<BYTE> pixels(size_t(mapped.RowPitch) * d.Height);
+                memcpy(pixels.data(), mapped.pData, pixels.size());
                 ctx_->Unmap(staging.Get(), 0);
-                if (SUCCEEDED(hr)) message = L"Screenshot saved to Pictures › CapView";
-                Log(L"screenshot: %s hr=0x%08X", path.c_str(), hr);
+                // Compressing takes a while; keep the picture moving meanwhile.
+                if (screenshotThread_.joinable()) screenshotThread_.join();
+                screenshotThread_ = std::thread([this, pixels = std::move(pixels), w = d.Width, h = d.Height,
+                                                 pitch = mapped.RowPitch] { WriteScreenshot(pixels, w, h, pitch); });
+                return;
             }
         }
     }
     ShowOsd(message);
+}
+
+void Renderer::WriteScreenshot(const std::vector<BYTE>& pixels, UINT w, UINT h, UINT pitch) {
+    const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    wchar_t name[64];
+    swprintf_s(name, L"\\CapView %04u-%02u-%02u %02u.%02u.%02u.png", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute,
+               t.wSecond);
+    const std::wstring path = ScreenshotDir() + name;
+    HRESULT hr;
+    {
+        ComPtr<IWICImagingFactory> wic;
+        ComPtr<IWICStream> stream;
+        ComPtr<IWICBitmapEncoder> encoder;
+        ComPtr<IWICBitmapFrameEncode> frame;
+        WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
+        hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic));
+        if (SUCCEEDED(hr)) hr = wic->CreateStream(&stream);
+        if (SUCCEEDED(hr)) hr = stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE);
+        if (SUCCEEDED(hr)) hr = wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder);
+        if (SUCCEEDED(hr)) hr = encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache);
+        if (SUCCEEDED(hr)) hr = encoder->CreateNewFrame(&frame, nullptr);
+        if (SUCCEEDED(hr)) hr = frame->Initialize(nullptr);
+        if (SUCCEEDED(hr)) hr = frame->SetSize(w, h);
+        if (SUCCEEDED(hr)) hr = frame->SetPixelFormat(&format);
+        if (SUCCEEDED(hr)) hr = frame->WritePixels(h, pitch, UINT(pixels.size()), const_cast<BYTE*>(pixels.data()));
+        if (SUCCEEDED(hr)) hr = frame->Commit();
+        if (SUCCEEDED(hr)) hr = encoder->Commit();
+    }
+    if (com) CoUninitialize();
+    Log(L"screenshot: %s hr=0x%08X", path.c_str(), hr);
+    ShowOsd(SUCCEEDED(hr) ? L"Screenshot saved to Pictures › CapView" : L"Screenshot failed (see log)");
 }
 
 // ---------------------------------------------------------------- render loop
@@ -1112,8 +1189,13 @@ void Renderer::Run() {
     while (!stop_) {
         const float barTarget = cur_.ui.barVisible ? 1.0f : 0.0f;
         const bool animating = cur_.osdUntil || barAlpha_ != barTarget;
-        if (smoothActive_) WaitForSingleObject(swapReady_, 100);  // next monitor refresh
-        else WaitForSingleObject(wake_, animating ? 15 : INFINITE);
+        if (smoothActive_) {  // next monitor refresh
+            WaitForSingleObject(swapReady_, 100);
+            for (UINT i = 0; vblank_ && i < refreshDivider_; ++i)
+                if (FAILED(vblank_->WaitForVBlank())) vblank_.Reset();
+        } else {
+            WaitForSingleObject(wake_, animating ? 15 : INFINITE);
+        }
         if (stop_) break;
         const double precise = Now();
 
@@ -1156,9 +1238,11 @@ void Renderer::Run() {
         if (hasVideo_) UpdatePicture(precise, false);
         UpdateSmooth(precise);
         Draw(osdAlpha, precise);
+        if (smoothActive_) CheckPace(precise);
         if (cur_.screenshot) SaveScreenshot();
     }
 
+    if (screenshotThread_.joinable()) screenshotThread_.join();
     if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
     CoUninitialize();
 }

@@ -19,12 +19,17 @@ call :shader CSDetail cs_5_0 CSDetail || exit /b 1
 call :shader CSFlow cs_5_0 CSFlow || exit /b 1
 call :shader CSFlowFine cs_5_0 CSFlow framegen /DFINE || exit /b 1
 call :shader CSMoving cs_5_0 CSMoving || exit /b 1
+call :shader CSCover cs_5_0 CSCover || exit /b 1
 call :shader CSAgree cs_5_0 CSAgree || exit /b 1
 call :shader CSAgreeFine cs_5_0 CSAgree framegen /DFINE || exit /b 1
 call :shader CSMedian cs_5_0 CSMedian || exit /b 1
 call :shader CSMedianMid cs_5_0 CSMedian framegen /DMID || exit /b 1
 call :shader CSTrust cs_5_0 CSTrust || exit /b 1
 call :shader CSPull cs_5_0 CSPull || exit /b 1
+call :shader CSPick cs_5_0 CSPick || exit /b 1
+call :shader CSGuess cs_5_0 CSGuess || exit /b 1
+call :shader CSPlane cs_5_0 CSPlane || exit /b 1
+call :shader CSGround cs_5_0 CSGround framegen /DFINE || exit /b 1
 call :shader CSCheck cs_5_0 CSCheck framegen /DFINE || exit /b 1
 call :shader CSCut cs_5_0 CSCut || exit /b 1
 call :shader CSSplat cs_5_0 CSSplat || exit /b 1
@@ -37,6 +42,7 @@ call :shader PSShrink ps_4_0 PSShrink enhance || exit /b 1
 call :shader CSNetFirst cs_5_0 CSNet neural /DFIRST || exit /b 1
 call :shader CSNet cs_5_0 CSNet neural || exit /b 1
 call :shader CSNetLast cs_5_0 CSNet neural /DLAST || exit /b 1
+if "%1"=="shaders" exit /b 0
 
 rc /nologo /i src /fo build\app.res src\app.rc || exit /b 1
 cl /nologo /std:c++17 /utf-8 /O2 /MT /EHsc /W3 /DUNICODE /D_UNICODE /Ibuild /Fo:build\ /Fe:build\CapView.exe ^

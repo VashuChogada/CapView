@@ -34,9 +34,14 @@ Right-click › **Scaling**:
   picture (blocks, noise, halos, smeared colors) while enlarging it. Uses more GPU;
   if yours is too slow, CapView falls back to Enhanced by itself. **AI resolution**
   sets its output: match the window (best), 1080p, 1440p or 4K.
+  Fine texture like road grain is kept.
 - **Enhanced**: cleaner edges and sharpening for very little GPU. Best for good cards.
 
 **Sharpness** adjusts both, or use the `[` and `]` keys.
+
+Many cheap cards (MacroSilicon chips, sold under countless names) boost contrast and
+color by themselves and mislabel their colors, so games look too bright and neon.
+CapView switches that off while it runs, so you get the console's real colors.
 
 ## Smooth motion
 
@@ -49,7 +54,9 @@ plays at 120, 144, 165… fps. 30 fps games are detected and smoothed too, even 
 - Combined with AI scaling, generated frames are made from the cleaned-up picture.
 - It needs the next real frame before it can draw the ones in between, so the picture
   runs about 19 ms later for 60 fps games and 35 ms for 30 fps games, plus one
-  monitor refresh with AI scaling. Leave it off when every millisecond counts.
+  monitor refresh with AI scaling. Sound is delayed to match. Leave it off when every
+  millisecond counts.
+- With several monitors, it follows the one CapView is on.
 - Press `I` to see what it's doing.
 
 ## Build it yourself
