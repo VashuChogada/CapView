@@ -39,24 +39,29 @@ private:
         float cell, texel, phase;
         UINT flags;
         UINT stride;
-        float pad;
+        float tintLevel;
     };
 
     bool EnsureTextures(const D3D11_TEXTURE2D_DESC& src);
-    bool MakeTex(UINT w, UINT h, DXGI_FORMAT fmt, Tex& out);
+    bool MakeTex(UINT w, UINT h, DXGI_FORMAT fmt, Tex& out, bool mips = false);
+    void UseTints(int src, int dst);
     void Dispatch(ID3D11ComputeShader* cs, Params p, const Tex& grid, std::initializer_list<ID3D11ShaderResourceView*> in,
                   std::initializer_list<ID3D11UnorderedAccessView*> out, UINT groupsX = 0, UINT groupsY = 1);
+    void DrawFull(ID3D11PixelShader* ps, std::initializer_list<ID3D11ShaderResourceView*> in,
+                  std::initializer_list<ID3D11RenderTargetView*> out);
     void EstimateFlow(int prev, int next);
     void Agree(ID3D11ComputeShader* cs, Params p, const Tex& grid, int level, const Tex& ab, const Tex& ba, int prev,
                int next, std::initializer_list<UINT> strides);
 
-    static constexpr int kMaxLevels = 8, kMaxInputs = 14;
+    static constexpr int kMaxLevels = 8, kMaxInputs = 14, kMaxOutputs = 4;  // two more slots hold the tints
+    static constexpr int kMaxLeanLayers = 8;
     ComPtr<ID3D11Device> dev_;
     ComPtr<ID3D11DeviceContext> ctx_;
-    ComPtr<ID3D11ComputeShader> lumaColor_, luma_, detail_, flow_, flowFine_, agree_, agreeFine_, moving_, makeCover_, median_, medianMid_, trust_, pull_, pick_, guess_, plane_, onGround_,
-        check_, cut_, splat_, resolve_;
+    ComPtr<ID3D11ComputeShader> lumaColor_, luma_, detail_, makeTint_, flow_, flowFine_, agree_, agreeFine_, moving_, findBroken_, settle_, makeCover_, median_, medianMid_, trust_, pull_, pick_, guess_, plane_, onGround_,
+        check_, cut_, splat_, resolve_, makeLook_, leanFirst_, lean_, leanLast_;
     ComPtr<ID3D11VertexShader> vs_;
-    ComPtr<ID3D11PixelShader> warp_;
+    ComPtr<ID3D11PixelShader> warp_, blend_;
+    ComPtr<ID3D11Buffer> weights_[kMaxLeanLayers];  // of the small network that picks between the frames
     ComPtr<ID3D11SamplerState> linear_;
     struct Buf {  // raw bytes the shaders pass on
         ComPtr<ID3D11Buffer> buf;
@@ -74,8 +79,14 @@ private:
     ComPtr<ID3D11Texture2D> color_[2], out_;
     ComPtr<ID3D11ShaderResourceView> colorSrv_[2], outSrv_;
     ComPtr<ID3D11RenderTargetView> outRtv_;
+    ComPtr<ID3D11Texture2D> pair_[2];  // the picture as either frame alone would have it
+    ComPtr<ID3D11ShaderResourceView> pairSrv_[2];
+    ComPtr<ID3D11RenderTargetView> pairRtv_[2];
+    Tex look_[4], feature_[2][2], leanMap_;  // what the network sees, what it works with, and its answer
     Tex overlay_[2];                                  // how surely something is HUD: now and before
+    Tex overlayRaw_, broken_;                         // the same before a second look, and where it moved after all
     Tex cover_;                                       // the same, prepared for drawing
+    Tex tint_[2];                                     // color without brightness, per frame, with mips
     Tex movingTex_[kMaxLevels];                       // how much changed between the frames, per level
     Tex lumaTex_[kMaxLevels];                         // scratch while building the pyramid
     Tex pyramid_[2][kMaxLevels];                      // what gets matched: [frame][level], level 0 = video / base_

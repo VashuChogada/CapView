@@ -8,7 +8,9 @@
 //                        -> CSPick, CSGuess, CSPlane (how the ground moves)
 //                        -> CSCheck (fill what can't be known)
 //                        -> CSCut
-// Once per drawn frame:  CSSplat -> CSResolve -> CSMedian -> PSWarp
+// Once per drawn frame:  CSSplat -> CSResolve -> CSMedian -> PSWarp (both frames,
+//                        moved to this moment) -> CSLook, CSLean (a small network:
+//                        which of the two to believe where) -> PSBlend
 //
 // Motion vectors are in video pixels. "A" is the older frame, "B" the newer.
 
@@ -21,7 +23,7 @@ cbuffer Params : register(b0) {
     float phase;       // 0 = frame A, 1 = frame B
     uint flags;
     uint stride;       // how far away CSAgree looks for better motion
-    float pad;
+    float tintLevel;   // mip of the tints with one texel per output cell
 };
 #define F_COARSEST 1u  // no coarser level to start from: search wide instead
 #define F_TEMPORAL 2u  // last pair's motion is available as a hint
@@ -33,12 +35,14 @@ cbuffer Params : register(b0) {
 // Tuned on game footage with every other frame hidden and compared afterwards.
 // Lengths are for 1080p and scale with the picture.
 static const float kChangeLow = 0.01, kChangeHigh = 0.04;  // brightness change that counts as movement
+static const float kTint = 0.15, kTintMax = 0.4;  // cost of matching something of another color
+static const float kUnlikeTint = 1;    // and how much color says about what belongs together, next to brightness
 static const float kSame = 0.3;        // motion closer than this isn't worth trying twice
 static const float kAgreeing = 1.5;    // neighbours this close are in agreement
-static const float kLonely = 0.0015;   // cost per pixel of disagreeing with a neighbour...
+static const float kLonely = 0.001;    // cost per pixel of disagreeing with a neighbour...
 static const float kLonelyMax = 8.0;   // ...up to this many pixels, so real edges survive
 static const float kMismatch = 2.0;    // further apart there and back: hidden in the other frame
-static const float kBacking = 4;       // neighbours (of 8) that must share a motion to trust it
+static const float kBacking = 3;       // neighbours (of 8) that must share a motion to trust it
 static const float kGround = 0.02;     // how much worse the ground's motion may fit than a lucky find...
 static const float kLikely = 0.05;     // ...in an area that mostly is ground...
 static const float kLikelyTrusted = 0.03;  // ...and there, than a motion that seemed certain
@@ -49,6 +53,11 @@ static const float kCoverShade = 0.15;  // brightness difference that shows some
 static const float kCalm = 0.12;        // at most this much of the picture moves...
 static const float kUnsure = 0.6;       // ...and this much of that can't be followed: don't try
 static const float kOverlay = 0.55;     // how sure to be that something is laid over the picture
+static const float kBroke = 1, kHolds = 0.5;  // marks in the overlay map: just moved; stays put and has detail
+static const float kBrokenShare = 0.5;  // moved compared to held, for what's between not to be an overlay either
+static const float kLasting = 9;        // frames after which an overlay is one for good, until it changes itself
+static const float2 kDiffer = float2(0.04, 0.1);   // when the frames show different things: from, surely
+static const float kBehind = 0.06, kInFront = 16;  // cost of drawing what's behind, and how differently things in front move
 static const float kDistinct = 0.02;   // how much better unshared motion must fit to be kept
 
 SamplerState linearClamp : register(s0);
@@ -99,6 +108,29 @@ RWTexture2D<float2> matchOut : register(u0);
 Texture2D<float2> matchSrc : register(t0);
 Texture2D<float2> matchDst : register(t1);
 
+// Color without brightness, for telling things apart that are equally bright: a
+// pink helmet and the grey road behind it. One texel per cell of the finest
+// motion grid, with mips for the coarser ones.
+RWTexture2D<float2> tintOut : register(u0);
+Texture2D<float2> tintSrc : register(t14);
+Texture2D<float2> tintDst : register(t15);
+
+[numthreads(8, 8, 1)] void CSTint(uint3 id : SV_DispatchThreadID) {
+    if (any(id.xy >= uint2(gridSize))) return;
+    float2 uv = (id.xy + 0.5) / gridSize, o = 0.25 / gridSize;
+    float3 c = 0.25 * (lumaIn.SampleLevel(linearClamp, uv + o, 0).rgb + lumaIn.SampleLevel(linearClamp, uv - o, 0).rgb +
+                       lumaIn.SampleLevel(linearClamp, uv + float2(o.x, -o.y), 0).rgb +
+                       lumaIn.SampleLevel(linearClamp, uv + float2(-o.x, o.y), 0).rgb);
+    float y = dot(c, float3(0.299, 0.587, 0.114));
+    tintOut[id.xy] = float2(c.b - y, c.r - y);
+}
+
+// How much the color differs between a spot and where this motion takes it.
+float TintChange(float2 tint, float2 to) {
+    float2 d = abs(tint - tintDst.SampleLevel(linearClamp, to / videoSize, tintLevel));
+    return min(d.x + d.y, kTintMax);
+}
+
 // 1 where something changed between the frames, 0 where the picture is
 // identical: HUD, menus, text. Those would otherwise drag the motion of
 // everything around them toward "not moving". Coarser levels are averaged.
@@ -128,13 +160,49 @@ float4 Overlay(int2 p) {
         if (moved > 0.04) beside = 0.06;
     }
     float change = abs(matchSrc.Load(int3(p, 0)).y - matchDst.Load(int3(p, 0)).y);
-    if (!(flags & F_TEMPORAL) || change > 0.005 + 0.2 * (hi - lo)) return 0;
+    if (!(flags & F_TEMPORAL)) return 0;
     float4 old = overlayOld.Load(int3(p, 0));
+    if (change > 0.005 + 0.2 * (hi - lo)) return float4(0, 0, 0, old.y >= kOverlay ? kBroke : 0);
     // Standing still proves nothing in a still picture: a menu about to scroll
     // isn't an overlay. Only counts while other things move around here.
     bool busy = movedBefore.SampleLevel(linearClamp, (p + 0.5) / gridSize, 0) > 0.15;
-    float sure = min(1, old.x + 0.25 * busy), edge = saturate(old.z + beside * busy);
-    return float4(sure, stillHi - stillLo > 0.1 || edge > 0.6 || spread > 0.9 ? sure : 0, edge, 0);
+    float age = min(1, old.x + busy / kLasting), sure = min(1, age * kLasting / 4), edge = saturate(old.z + beside * busy);
+    bool detail = stillHi - stillLo > 0.1;
+    return float4(age, detail || edge > 0.6 || spread > 0.9 ? sure : 0, edge, detail && sure >= kOverlay ? kHolds : 0);
+}
+
+// Something that merely stood still for a while, like the player with the world
+// rushing by, looks like an overlay too, until it moves. Its outline shows that
+// at once, but the flat parts inside look the same as before and would stay
+// behind. So those go by the outlines around them, unless they have been there
+// for longer: hearts stay, whatever passes behind them.
+// Per block of 16x16. x: how much of an overlay just moved, y: how much held.
+RWTexture2D<float2> brokenOut : register(u0);
+
+[numthreads(8, 8, 1)] void CSBroken(uint3 id : SV_DispatchThreadID) {
+    if (any(id.xy >= uint2(gridSize))) return;
+    float2 sum = 0;
+    [loop] for (int i = 0; i < 256; ++i) {
+        float w = overlayOld.Load(int3(id.xy * 16 + int2(i & 15, i >> 4), 0)).w;
+        sum += float2(w > 0.75, abs(w - kHolds) < 0.25);
+    }
+    brokenOut[id.xy] = sum / 256;
+}
+
+Texture2D<float2> broken : register(t3);
+
+[numthreads(8, 8, 1)] void CSSettle(uint3 id : SV_DispatchThreadID) {
+    if (any(id.xy >= uint2(gridSize))) return;
+    float4 o = overlayOld.Load(int3(id.xy, 0));
+    [branch] if (o.y > 0 && o.w < 0.25 && o.x < 0.98) {
+        uint w, h;
+        broken.GetDimensions(w, h);
+        float2 sum = 0;
+        [unroll] for (int i = 0; i < 9; ++i)
+            sum += broken.SampleLevel(linearClamp, ((id.xy + 0.5) / 16 + int2(i % 3, i / 3) - 1) / float2(w, h), 0);
+        if (sum.x > 0.02 && sum.x > sum.y * kBrokenShare) o = 0;
+    }
+    overlayOut[id.xy] = o;
 }
 
 // For drawing. x: the overlay itself, y: what it hides in a frame, with a margin
@@ -174,32 +242,44 @@ RWTexture2D<float4> flowOut : register(u0);
 #else
 #define WIN 5
 #endif
-static float gWin[WIN * WIN], gWeight[WIN * WIN];
+// Every other texel, like the black squares of a chessboard: half the work, and
+// it finds the same.
+#define TAPS ((WIN * WIN + 1) / 2)
+int2 Tap(int i) {
+    int n = i * 2;
+    if (WIN % 2 == 0) n += (n / WIN) & 1;
+    return int2(n % WIN, n / WIN);
+}
+static float gWin[TAPS], gWeight[TAPS];
 static float2 gOrigin;  // top-left window texel
+static float2 gSpot, gTint;  // middle of the window in video pixels, and its color
 
 float MatchCost(float2 mv) {
     float2 inv = 1.0 / lumaSize, base = (gOrigin + 0.5 + mv / texel) * inv;
     float cost = 0;
-    [unroll] for (int i = 0; i < WIN * WIN; ++i)
-        cost += gWeight[i] * abs(gWin[i] - matchDst.SampleLevel(linearClamp, base + float2(i % WIN, i / WIN) * inv, 0).x);
+    [unroll] for (int i = 0; i < TAPS; ++i)
+        cost += gWeight[i] * abs(gWin[i] - matchDst.SampleLevel(linearClamp, base + Tap(i) * inv, 0).x);
     // Leaving the picture means matching against smeared edge pixels.
     float2 c = base + (WIN - 1) * 0.5 * inv;
+    cost += kTint * TintChange(gTint, gSpot + mv);
     return any(c < 0 || c > 1) ? cost + 0.02 : cost;
 }
 
 // Loads the window around a spot of the source frame.
 void Prepare(int2 p) {
     gOrigin = floor((p + 0.5) * cell / texel - WIN * 0.5 + 0.01);
+    gSpot = (p + 0.5) * cell;
+    gTint = tintSrc.SampleLevel(linearClamp, gSpot / videoSize, tintLevel);
     int2 maxT = int2(lumaSize) - 1;
     float total = 0;
     int i;
-    [unroll] for (i = 0; i < WIN * WIN; ++i) {
-        int3 q = int3(clamp(int2(gOrigin) + int2(i % WIN, i / WIN), int2(0, 0), maxT), 0);
+    [unroll] for (i = 0; i < TAPS; ++i) {
+        int3 q = int3(clamp(int2(gOrigin) + Tap(i), int2(0, 0), maxT), 0);
         gWin[i] = matchSrc.Load(q).x;
         gWeight[i] = movingMask.Load(q) + 0.02;
         total += gWeight[i];
     }
-    [unroll] for (i = 0; i < WIN * WIN; ++i) gWeight[i] /= total;
+    [unroll] for (i = 0; i < TAPS; ++i) gWeight[i] /= total;
 }
 
 [numthreads(8, 8, 1)] void CSFlow(uint3 id : SV_DispatchThreadID) {
@@ -296,7 +376,7 @@ void Prepare(int2 p) {
         around[i] = flowCoarse.Load(int3(clamp(p + kDir8[i], int2(0, 0), maxC), 0)).xy;
         apart = max(apart, length(around[i] - own.xy));
     }
-    [branch] if (apart < kAgreeing * unit && own.z < 0.02) {  // already in agreement: most of the picture
+    [branch] if (apart < kAgreeing * unit && own.z < 0.04) {  // already in agreement: most of the picture
         flowOut[id.xy] = own;
         return;
     }
@@ -580,8 +660,8 @@ void SolveStep() {
 bool Unmistakable(float cost) {
     float mean = 0, contrast = 0;
     int i;
-    [unroll] for (i = 0; i < WIN * WIN; ++i) mean += gWeight[i] * gWin[i];
-    [unroll] for (i = 0; i < WIN * WIN; ++i) contrast += gWeight[i] * abs(gWin[i] - mean);
+    [unroll] for (i = 0; i < TAPS; ++i) mean += gWeight[i] * gWin[i];
+    [unroll] for (i = 0; i < TAPS; ++i) contrast += gWeight[i] * abs(gWin[i] - mean);
     return contrast > 0.03 && cost < contrast * 0.5;
 }
 
@@ -650,6 +730,7 @@ Texture2D<float4> groundWide : register(t12);  // ...and 240
     const bool leaves = any(to < 0 || to > 1);
     float2 uv = (p + 0.5) / gridSize;
     float own = matchSrc.SampleLevel(linearClamp, uv, 0).y, shade = SoftShade(matchSrc, (p + 0.5) * cell);
+    const float2 ownTint = tintSrc.Load(int3(p, 0));
     // Is this area ground, and does this spot look like it?
     float4 area = groundNear.SampleLevel(linearClamp, uv, 0) + 0.1 * groundWide.SampleLevel(linearClamp, uv, 0);
     // Along the edge nothing could be compared: ask further around.
@@ -678,7 +759,8 @@ Texture2D<float4> groundWide : register(t12);  // ...and 240
             if (any(q < 0 || q > maxC)) continue;
             float4 t = trusted[0].Load(int3(q, 0));
             if (t.w < 0.5) continue;
-            float unlike = abs(matchSrc.SampleLevel(linearClamp, (q + 0.5) / gridSize, 0).y - own);
+            float2 tint = abs(tintSrc.Load(int3(q, 0)) - ownTint);
+            float unlike = abs(matchSrc.SampleLevel(linearClamp, (q + 0.5) / gridSize, 0).y - own) + kUnlikeTint * (tint.x + tint.y);
             if (onGround) {  // only what looks alike has a say: shadows stay with what casts them
                 float say = exp(-unlike * 20);
                 near += say;
@@ -710,7 +792,7 @@ Texture2D<float4> groundWide : register(t12);  // ...and 240
         // Leaving the picture: nothing to compare, so go by what's around.
         bool fits = leaves ? likely || (near > 0 && onPlane >= near * 0.5)
                            : MatchCost(ground) < fillCost + (likely ? kLikely : 0) && Shade(p, ground) < Shade(p, fill) + kShade;
-        if (fits) { fill = ground; hidden = leaves; }
+        if (fits && !(near > 0.5 && onPlane < near * 0.15 && !likely)) { fill = ground; hidden = leaves; }
     }
     flowOut[p] = float4(fill, f.z, hidden);
 }
@@ -738,9 +820,20 @@ Texture2D<float4> flowBA : register(t3);
 RWTexture2D<uint> splatA : register(u1);
 RWTexture2D<uint> splatB : register(u2);
 
-uint Pack(float4 f, uint2 p) {
-    // Trustworthy and well matched wins; fast things are usually in front.
-    float score = (f.w > 0.5 ? 0.0 : 0.5) + 0.3 * saturate(1.0 - f.z * 12.0) + 0.2 * saturate(length(f.xy) / 64.0);
+// Two things can cross a spot between the frames, both seen before and after: a
+// leg, and the ground rushing by behind it. The one in front is what moves unlike
+// the wider surroundings. (Not simply the faster one: cameras follow the player.)
+Texture2D<float4> wideAB : register(t8);  // trusted motion averaged over about 130 pixels
+Texture2D<float4> wideBA : register(t9);
+
+float Apart(Texture2D<float4> wide, float2 uv, float2 mv) {
+    float4 t = wide.SampleLevel(linearClamp, uv, 0);
+    return t.w > 0.05 ? length(mv - t.xy / t.w) * 1080 / videoSize.y : 0;
+}
+
+uint Pack(float4 f, uint2 p, float apart) {
+    // Trustworthy and well matched wins, then what's in front.
+    float score = (f.w > 0.5 ? 0.0 : 0.5) + 0.2 * saturate(1.0 - f.z * 12.0) + 0.3 * saturate(apart / 48.0);
     return (uint(1.0 + score * 4094.0) << 20) | (p.y * uint(gridSize.x) + p.x);
 }
 
@@ -751,15 +844,16 @@ uint Pack(float4 f, uint2 p) {
     int2 pa = int2(floor(id.xy + 0.5 + a.xy * phase / cell));
     int2 pb = int2(floor(id.xy + 0.5 + b.xy * (1 - phase) / cell));
     int2 size = int2(gridSize);
-    if (all(pa >= 0 && pa < size)) InterlockedMax(splatA[pa], Pack(a, id.xy));
-    if (all(pb >= 0 && pb < size)) InterlockedMax(splatB[pb], Pack(b, id.xy));
+    float2 uv = (id.xy + 0.5) / gridSize;
+    if (all(pa >= 0 && pa < size)) InterlockedMax(splatA[pa], Pack(a, id.xy, Apart(wideAB, uv, a.xy)));
+    if (all(pb >= 0 && pb < size)) InterlockedMax(splatB[pb], Pack(b, id.xy, Apart(wideBA, uv, b.xy)));
 }
 
 Texture2D<uint> splatInA : register(t4);
 Texture2D<uint> splatInB : register(t5);
 
 static float2 gBest, gVis;
-static float gBestCost, gShade, gSpeed;
+static float gBestCost, gShade, gSpeed, gDiff;
 static bool gStays, gCovers;
 
 // Could this motion pass through this spot? Keeps the most convincing one.
@@ -777,14 +871,15 @@ void Consider(float2 center, float2 mv) {
             float2 o = float2(x, y) * 1.5 * inv;
             diff += abs(matchSrc.SampleLevel(linearClamp, ua + o, 0).x - matchDst.SampleLevel(linearClamp, ub + o, 0).x);
         }
-    diff /= 9.0;
-    // Seen in both frames: they must agree. Seen in one: plausible only if that
-    // frame knows this spot gets hidden. Seen in neither: last resort.
+    diff = diff / 9.0 + kTint * TintChange(tintSrc.SampleLevel(linearClamp, ua, 0), ub * videoSize);
+    // Seen in both frames: they must agree. Seen in one: plausible if that frame
+    // knows this spot gets hidden, less so if not. Seen in neither: last resort.
     // Passing under an overlay counts as hidden, too.
-    float both = min(va, vb), one = max(va * fa.w, vb * fb.w);
+    float both = min(va, vb), one = max(va * max(fa.w, 0.5), vb * max(fb.w, 0.5));
     bool under = any(mv != 0) && max(overlayMask.SampleLevel(linearClamp, ua, 0).y, overlayMask.SampleLevel(linearClamp, ub, 0).y) > 0.2;
     if (under) one = 1;
     float cost = lerp(lerp(0.30 + diff, 0.10, one), diff, both);
+    if (both > 0) cost += kBehind * both * saturate(1 - Apart(wideAB, ua, mv) / kInFront);
     // The ground lies below everything, so it can't pass over a spot that looks
     // the same in both frames (a shadow, the player) but different from it.
     float2 from = center - mv * phase;
@@ -798,6 +893,7 @@ void Consider(float2 center, float2 mv) {
     }
     if (cost < gBestCost) {
         gBestCost = cost;
+        gDiff = diff;
         gBest = mv;
         gVis = float2(va, vb);
     }
@@ -811,6 +907,7 @@ void Consider(float2 center, float2 mv) {
     uint w = uint(gridSize.x);
     gBestCost = 1e9;
     gBest = 0;
+    gDiff = 0;
     gVis = 0;
     float shadeA = SoftShade(matchSrc, center), shadeB = SoftShade(matchDst, center);
     gShade = (shadeA + shadeB) * 0.5;
@@ -824,6 +921,10 @@ void Consider(float2 center, float2 mv) {
         if (a) Consider(center, flowAB.Load(int3(ia % w, ia / w, 0)).xy);
         if (b) Consider(center, -flowBA.Load(int3(ib % w, ib / w, 0)).xy);
     }
+    // Where the frames show different things, like a hand that turned, fading
+    // would show both at once, see-through. Better to lean on the nearer one.
+    float differ = smoothstep(kDiffer.x, kDiffer.y, gDiff), later = (phase - 0.5) * 12;
+    gVis *= 1 - differ * saturate(float2(later, -later));
     if (gCovers) {  // so something lies over the ground here: say so, or the ground around would take it back
         if (gBestCost >= 0.3) gBest = 0;
         gVis = 1;
@@ -875,24 +976,36 @@ float2 Cover(float2 p) { return cover.SampleLevel(linearClamp, p / videoSize, 0)
 // What lies under an overlay or beyond the edge can't be seen in that frame.
 float Visible(float2 p, float2 mv) { return dot(mv, mv) < 4 ? 1 : (1 - Cover(p).y) * Inside(p, mv); }
 
-float3 Mix(float3 a, float3 b, float2 vis) {
-    // Both visible: cross-fade. Otherwise lean on the frame that can see it.
+// How far to lean from frame A to B. Both visible: cross-fade. Otherwise lean on
+// the one that can see it.
+float Lean(float2 vis) {
     float wa = (1 - phase) * (vis.x + 0.02), wb = phase * (vis.y + 0.02);
-    return (a * wa + b * wb) / (wa + wb);
+    return wb / (wa + wb);
 }
 
-float4 PSWarp(VSOut i) : SV_Target {
+// What the picture would be from either frame alone.
+struct Pair {
+    float4 a : SV_Target0;  // from A, and how far to lean to B
+    float4 b : SV_Target1;  // from B, and how well either frame can see this spot
+};
+
+Pair Same(float3 color) {
+    Pair o = {float4(color, 0.5), float4(color, 1)};
+    return o;
+}
+
+Pair PSWarp(VSOut i) {
     float2 p = i.pos.xy;
     int3 ip = int3(p, 0);
     // A cut between scenes: nothing sensible lies in between, so don't invent it.
     float n = max(1.0, float(stats.Load(8)));
-    if (stats.Load(4) / n > 0.65 && stats.Load(0) / n > 0.03) return float4(colorA.Load(ip).rgb, 1);
+    if (stats.Load(4) / n > 0.65 && stats.Load(0) / n > 0.03) return Same(colorA.Load(ip).rgb);
 
     // Something small jumps in a picture that otherwise stands still, like the
     // highlight in a menu. Two half pictures of it look like a smear; the
     // nearest real frame is just crisp.
     float moving = stats.Load(12), unsure = stats.Load(16);
-    if (moving < n / 255 * kCalm && unsure > moving * kUnsure) return float4(phase < 0.5 ? colorA.Load(ip).rgb : colorB.Load(ip).rgb, 1);
+    if (moving < n / 255 * kCalm && unsure > moving * kUnsure) return Same(phase < 0.5 ? colorA.Load(ip).rgb : colorB.Load(ip).rgb);
 
     float2 g = p / cell - 0.5, f = frac(g);
     int2 g0 = int2(floor(g)), maxC = int2(gridSize) - 1;
@@ -906,13 +1019,12 @@ float4 PSWarp(VSOut i) : SV_Target {
     }
     float w[4] = {(1 - f.x) * (1 - f.y), f.x * (1 - f.y), (1 - f.x) * f.y, f.x * f.y};
 
-    float3 color;
-    float sight = 0;  // how well either frame can see this spot
+    float3 a, b;
+    float lean, sight = 0;
     [branch] if (all(hi - lo < 1.5 * videoSize.y / 1080)) {
         // Everything around here moves together.
         float4 mv = m[0] * w[0] + m[1] * w[1] + m[2] * w[2] + m[3] * w[3];
         float2 pa = p - mv.xy * phase, pb = p + mv.xy * (1 - phase);
-        float3 a, b;
         [branch] if (flags & F_FAST) {
             a = colorA.SampleLevel(linearClamp, pa / videoSize, 0).rgb;
             b = colorB.SampleLevel(linearClamp, pb / videoSize, 0).rgb;
@@ -921,14 +1033,14 @@ float4 PSWarp(VSOut i) : SV_Target {
             b = Crisp(colorB, pb);
         }
         float2 seen = mv.zw * float2(Visible(pa, mv.xy), Visible(pb, mv.xy));
-        color = Mix(a, b, seen);
+        lean = Lean(seen);
         sight = max(seen.x, seen.y);
     } else {
         // A motion edge runs through: let the neighbours vote, trusting the ones
         // whose two frames agree on this exact pixel. Reaching out a few cells
         // turns seams between guesses into soft transitions.
-        float3 sum = 0;
         float total = 1e-5;
+        a = b = lean = 0;
         const int votes = flags & F_FAST ? 4 : 20;
         [loop] for (k = 0; k < votes; ++k) {
             int2 at = g0 + int2(k & 1, (k >> 1) & 1);
@@ -939,16 +1051,20 @@ float4 PSWarp(VSOut i) : SV_Target {
             }
             float4 v = flowMid.Load(int3(clamp(at, int2(0, 0), maxC), 0));
             float2 pa = p - v.xy * phase, pb = p + v.xy * (1 - phase);
-            float3 a = colorA.SampleLevel(linearClamp, pa / videoSize, 0).rgb;
-            float3 b = colorB.SampleLevel(linearClamp, pb / videoSize, 0).rgb;
+            float3 fromA = colorA.SampleLevel(linearClamp, pa / videoSize, 0).rgb;
+            float3 fromB = colorB.SampleLevel(linearClamp, pb / videoSize, 0).rgb;
             float2 seen = v.zw * float2(Visible(pa, v.xy), Visible(pb, v.xy));
-            float d = dot(abs(a - b), 1.0 / 3), both = min(v.z, v.w);
+            float d = dot(abs(fromA - fromB), 1.0 / 3), both = min(v.z, v.w);
             float weight = near * exp(-d * both * 4) * (max(v.z, v.w) + 0.02);
-            sum += Mix(a, b, seen) * weight;
+            a += fromA * weight;
+            b += fromB * weight;
+            lean += Lean(seen) * weight;
             total += weight;
-            sight = max(sight, max(seen.x, seen.y));
+            if (k < 4) sight += (near - 0.02) * max(seen.x, seen.y);  // changes gradually: the soft mix below has no steps
         }
-        color = sum / total;
+        a /= total;
+        b /= total;
+        lean /= total;
     }
 
     // HUD, text, crosshairs: a detailed pixel that is identical in both frames
@@ -964,9 +1080,117 @@ float4 PSWarp(VSOut i) : SV_Target {
             detail = max(detail, dot(abs(na - sa), 1.0 / 3));
             change += dot(abs(na - nb), 1.0 / 3);
         }
-        color = lerp(color, sa, still * saturate(detail * 12.0 - 0.3) * saturate(1.5 - change * 8.0));
+        still *= saturate(detail * 12.0 - 0.3) * saturate(1.5 - change * 8.0);
+        a = lerp(a, sa, still);
+        b = lerp(b, sa, still);
     }
     // Nobody knows what's here: a soft mix is less conspicuous than a wrong copy.
-    color = lerp(color, lerp(sa, sb, phase), max(Cover(p).x, saturate(1 - sight * 10)));
-    return float4(color, 1);
+    float3 soft = lerp(sa, sb, phase);
+    float lost = max(Cover(p).x, saturate(1 - sight * 10));
+    Pair o = {float4(lerp(a, soft, lost), lean), float4(lerp(b, soft, lost), sight)};
+    return o;
+}
+
+// Where the two disagree, one of them is usually wrong: a hand that wasn't found,
+// scraps of what's behind. Which one shows in the picture itself, so a small
+// network looks at both and decides, per 4x4 pixels. Trained for this app on
+// recorded games, with the real frame in between as the answer; the weights are in
+// framegen_weights.h.
+Texture2D<float4> pairA : register(t0);
+Texture2D<float4> pairB : register(t1);
+
+// In groups of 4 channels: 16 go in, the layers between have 8.
+#ifdef FIRST
+#define GROUPS_IN 4
+#else
+#define GROUPS_IN 2
+#endif
+Texture2D<float4> feature[GROUPS_IN] : register(t4);
+RWTexture2D<float4> featureOut[4] : register(u0);
+RWTexture2D<float> leanOut : register(u0);
+
+[numthreads(8, 8, 1)] void CSLook(uint3 id : SV_DispatchThreadID) {
+    if (any(id.xy >= uint2(gridSize))) return;
+    // 3x3 averages of 2x2 pixels: four are ours, the others show what changes to
+    // the right and below.
+    float4 a[9], b[9];
+    int i;
+    [unroll] for (i = 0; i < 9; ++i) {
+        float2 uv = (id.xy + 0.25 + 0.5 * float2(i % 3, i / 3)) / gridSize;
+        a[i] = pairA.SampleLevel(linearClamp, uv, 0);
+        b[i] = pairB.SampleLevel(linearClamp, uv, 0);
+    }
+    float4 meanA = 0, meanB = 0;
+    float apart = 0, detailA = 0, detailB = 0;
+    [unroll] for (i = 0; i < 4; ++i) {
+        int k = (i & 1) + (i >> 1) * 3;
+        meanA += a[k] * 0.25;
+        meanB += b[k] * 0.25;
+        float3 d = a[k].rgb - b[k].rgb;
+        apart += dot(d, d);
+        detailA += abs(dot(a[k + 1].rgb - a[k].rgb, 1)) + abs(dot(a[k + 3].rgb - a[k].rgb, 1));
+        detailB += abs(dot(b[k + 1].rgb - b[k].rgb, 1)) + abs(dot(b[k + 3].rgb - b[k].rgb, 1));
+    }
+    float4 m = flowMid.Load(int3(id.xy, 0));
+    float bend = 0;
+    [unroll] for (i = 0; i < 4; ++i)
+        bend += dot(abs(m.xy - flowMid.Load(int3(clamp(int2(id.xy) + kDir8[i], int2(0, 0), int2(gridSize) - 1), 0)).xy), 1);
+    float unit = 1080 / videoSize.y;
+    featureOut[0][id.xy] = float4(meanA.bgr - 0.5, meanB.b - 0.5);
+    featureOut[1][id.xy] = float4(meanB.gr - 0.5, sqrt(apart / 12) * 255 / 64, meanA.a - 0.5);
+    featureOut[2][id.xy] = float4(meanB.a, float2(detailA, detailB) / 12 * 255 / 32, saturate(m.z) - 0.5);
+    featureOut[3][id.xy] = float4(saturate(m.w) - 0.5, min(bend * unit, 32) / 16, min(length(m.xy) * unit, 64) / 64, phase - 0.5);
+}
+
+// One layer of the network. It looks at 3x3 cells, stride apart.
+#ifdef LAST
+#define GROUPS_OUT 1
+cbuffer Weights : register(b1) {
+    float4 bias[GROUPS_OUT];
+    float4 weight[9 * GROUPS_IN];
+};
+#else
+#define GROUPS_OUT 2
+cbuffer Weights : register(b1) {
+    float4 bias[GROUPS_OUT];
+    row_major float4x4 weight[9 * GROUPS_IN * GROUPS_OUT];
+};
+#endif
+
+[numthreads(8, 8, 1)] void CSLean(uint3 id : SV_DispatchThreadID) {
+    if (any(id.xy >= uint2(gridSize))) return;
+    int2 maxC = int2(gridSize) - 1;
+    float4 sum[GROUPS_OUT];
+    int o;
+    [unroll] for (o = 0; o < GROUPS_OUT; ++o) sum[o] = bias[o];
+    [unroll] for (int tap = 0; tap < 9; ++tap) {
+        int3 c = int3(clamp(int2(id.xy) + (int2(tap % 3, tap / 3) - 1) * int(stride), int2(0, 0), maxC), 0);
+        [unroll] for (int g = 0; g < GROUPS_IN; ++g) {
+            float4 x = feature[g].Load(c);
+#ifdef LAST
+            sum[0].x += dot(x, weight[tap * GROUPS_IN + g]);
+#else
+            [unroll] for (o = 0; o < GROUPS_OUT; ++o) sum[o] += mul(x, weight[(tap * GROUPS_IN + g) * GROUPS_OUT + o]);
+#endif
+        }
+    }
+#ifdef LAST
+    // The network corrects the first guess rather than starting from nothing.
+    float2 uv = (id.xy + 0.5) / gridSize, off = 0.25 / gridSize;
+    float guess = 0.25 * (pairA.SampleLevel(linearClamp, uv + off, 0).a + pairA.SampleLevel(linearClamp, uv - off, 0).a +
+                          pairA.SampleLevel(linearClamp, uv + float2(off.x, -off.y), 0).a +
+                          pairA.SampleLevel(linearClamp, uv + float2(-off.x, off.y), 0).a);
+    guess = clamp(guess, 0.02, 0.98);
+    leanOut[id.xy] = 1 / (1 + exp(-sum[0].x) * (1 - guess) / guess);
+#else
+    [unroll] for (o = 0; o < GROUPS_OUT; ++o) featureOut[o][id.xy] = max(sum[o], sum[o] * 0.1);
+#endif
+}
+
+Texture2D<float> leanMap : register(t2);
+
+float4 PSBlend(VSOut i) : SV_Target {
+    float4 a = pairA.Load(int3(i.pos.xy, 0)), b = pairB.Load(int3(i.pos.xy, 0));
+    float lean = flags & F_FAST ? a.a : leanMap.SampleLevel(linearClamp, i.pos.xy / videoSize, 0);
+    return float4(lerp(a.rgb, b.rgb, lean), 1);
 }
