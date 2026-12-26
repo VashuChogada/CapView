@@ -16,9 +16,12 @@ rem Frame generation and scaling shaders become C headers (fxc ships with the Wi
 call :shader CSLumaColor cs_5_0 CSLuma framegen /DFROM_COLOR || exit /b 1
 call :shader CSLuma cs_5_0 CSLuma || exit /b 1
 call :shader CSDetail cs_5_0 CSDetail || exit /b 1
+call :shader CSTint cs_5_0 CSTint || exit /b 1
 call :shader CSFlow cs_5_0 CSFlow || exit /b 1
 call :shader CSFlowFine cs_5_0 CSFlow framegen /DFINE || exit /b 1
 call :shader CSMoving cs_5_0 CSMoving || exit /b 1
+call :shader CSBroken cs_5_0 CSBroken || exit /b 1
+call :shader CSSettle cs_5_0 CSSettle || exit /b 1
 call :shader CSCover cs_5_0 CSCover || exit /b 1
 call :shader CSAgree cs_5_0 CSAgree || exit /b 1
 call :shader CSAgreeFine cs_5_0 CSAgree framegen /DFINE || exit /b 1
@@ -36,6 +39,11 @@ call :shader CSSplat cs_5_0 CSSplat || exit /b 1
 call :shader CSResolve cs_5_0 CSResolve || exit /b 1
 call :shader VSFull vs_5_0 VSFull || exit /b 1
 call :shader PSWarp ps_5_0 PSWarp || exit /b 1
+call :shader CSLook cs_5_0 CSLook || exit /b 1
+call :shader CSLeanFirst cs_5_0 CSLean framegen /DFIRST || exit /b 1
+call :shader CSLean cs_5_0 CSLean || exit /b 1
+call :shader CSLeanLast cs_5_0 CSLean framegen /DLAST || exit /b 1
+call :shader PSBlend ps_5_0 PSBlend || exit /b 1
 call :shader PSUpscale ps_4_0 PSUpscale enhance || exit /b 1
 call :shader PSSharpen ps_4_0 PSSharpen enhance || exit /b 1
 call :shader PSShrink ps_4_0 PSShrink enhance || exit /b 1
