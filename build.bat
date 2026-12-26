@@ -34,6 +34,15 @@ call :shader CSPick cs_5_0 CSPick || exit /b 1
 call :shader CSGuess cs_5_0 CSGuess || exit /b 1
 call :shader CSPlane cs_5_0 CSPlane || exit /b 1
 call :shader CSGround cs_5_0 CSGround framegen /DFINE || exit /b 1
+call :shader CSCount cs_5_0 CSCount || exit /b 1
+call :shader CSMenu cs_5_0 CSMenu || exit /b 1
+call :shader CSBlocks cs_5_0 CSBlocks || exit /b 1
+call :shader CSLines cs_5_0 CSLines || exit /b 1
+call :shader CSLayers cs_5_0 CSLayers || exit /b 1
+call :shader CSWindow cs_5_0 CSWindow || exit /b 1
+call :shader CSBars cs_5_0 CSBars || exit /b 1
+call :shader CSChoose cs_5_0 CSChoose || exit /b 1
+call :shader CSSmooth cs_5_0 CSSmooth || exit /b 1
 call :shader CSCheck cs_5_0 CSCheck framegen /DFINE || exit /b 1
 call :shader CSCut cs_5_0 CSCut || exit /b 1
 call :shader CSSplat cs_5_0 CSSplat || exit /b 1

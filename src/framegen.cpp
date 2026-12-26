@@ -24,6 +24,15 @@
 #include "fx_CSGuess.h"
 #include "fx_CSPlane.h"
 #include "fx_CSGround.h"
+#include "fx_CSCount.h"
+#include "fx_CSMenu.h"
+#include "fx_CSBlocks.h"
+#include "fx_CSLines.h"
+#include "fx_CSLayers.h"
+#include "fx_CSWindow.h"
+#include "fx_CSBars.h"
+#include "fx_CSChoose.h"
+#include "fx_CSSmooth.h"
 #include "fx_CSCheck.h"
 #include "fx_CSCut.h"
 #include "fx_CSSplat.h"
@@ -41,7 +50,7 @@ static const std::initializer_list<UINT> kCoarseStrides = {2, 1}, kFineStrides =
 
 static constexpr UINT kPicksX = 64, kPicksY = 32, kGuesses = 128;  // same in framegen.hlsl
 
-enum : UINT { kCoarsest = 1, kTemporal = 2, kTaps4 = 4, kWide = 8, kFastWarp = 16, kBack = 32 };  // F_* in framegen.hlsl
+enum : UINT { kCoarsest = 1, kTemporal = 2, kTaps4 = 4, kWide = 8, kFastWarp = 16, kBack = 32, kMenu = 64 };  // F_* in framegen.hlsl
 
 // ---------------------------------------------------------------- setup
 
@@ -75,6 +84,15 @@ bool FrameGen::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
     cs(fx_CSGuess, sizeof(fx_CSGuess), guess_);
     cs(fx_CSPlane, sizeof(fx_CSPlane), plane_);
     cs(fx_CSGround, sizeof(fx_CSGround), onGround_);
+    cs(fx_CSCount, sizeof(fx_CSCount), count_);
+    cs(fx_CSMenu, sizeof(fx_CSMenu), findMenu_);
+    cs(fx_CSBlocks, sizeof(fx_CSBlocks), makeBlocks_);
+    cs(fx_CSLines, sizeof(fx_CSLines), findLines_);
+    cs(fx_CSLayers, sizeof(fx_CSLayers), makeLayers_);
+    cs(fx_CSWindow, sizeof(fx_CSWindow), findWindow_);
+    cs(fx_CSBars, sizeof(fx_CSBars), makeBars_);
+    cs(fx_CSChoose, sizeof(fx_CSChoose), choose_);
+    cs(fx_CSSmooth, sizeof(fx_CSSmooth), smooth_);
     cs(fx_CSCheck, sizeof(fx_CSCheck), check_);
     cs(fx_CSCut, sizeof(fx_CSCut), cut_);
     cs(fx_CSSplat, sizeof(fx_CSSplat), splat_);
@@ -112,7 +130,12 @@ bool FrameGen::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
 
     // Sizes as laid out in framegen.hlsl.
     ok = ok && MakeBuf(32, stats_) && MakeBuf(kPicksX * kPicksY * 20, picks_) &&
-         MakeBuf(kGuesses * 40, guesses_) && MakeBuf(80, ground_);
+         MakeBuf(kGuesses * 40, guesses_) && MakeBuf(144, ground_) &&
+         MakeBuf(16 + 2 * 512 * 8, counts_);
+    for (auto& a : asked_) {
+        const D3D11_BUFFER_DESC d{4, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
+        ok = ok && SUCCEEDED(dev->CreateBuffer(&d, nullptr, &a));
+    }
 
     flowTimer_.Create(dev);
     warpTimer_.Create(dev);
@@ -202,7 +225,16 @@ bool FrameGen::EnsureTextures(const D3D11_TEXTURE2D_DESC& src) {
     for (Tex& t : overlay_) ok = ok && MakeTex(pyramid_[0][0].w, pyramid_[0][0].h, DXGI_FORMAT_R8G8B8A8_UNORM, t);
     ok = ok && MakeTex(pyramid_[0][0].w, pyramid_[0][0].h, DXGI_FORMAT_R8G8B8A8_UNORM, cover_) &&
          MakeTex(pyramid_[0][0].w, pyramid_[0][0].h, DXGI_FORMAT_R8G8B8A8_UNORM, overlayRaw_) &&
-         MakeTex((pyramid_[0][0].w + 15) / 16, (pyramid_[0][0].h + 15) / 16, DXGI_FORMAT_R16G16_FLOAT, broken_);
+         MakeTex((pyramid_[0][0].w + 15) / 16, (pyramid_[0][0].h + 15) / 16, DXGI_FORMAT_R16G16_FLOAT, broken_) &&
+         MakeTex((pyramid_[0][1].w + 15) / 16, (pyramid_[0][1].h + 15) / 16, vec, blocks_[0]) &&
+         MakeTex(blocks_[0].w, blocks_[0].h, vec, blocks_[1]) &&
+         MakeTex(blocks_[0].w, blocks_[0].h, vec, blocks_[2]) &&
+         MakeTex(pyramid_[0][0].w, pyramid_[0][0].h, DXGI_FORMAT_R8G8B8A8_UNORM, layers_[0]) &&
+         MakeTex(pyramid_[0][0].w, pyramid_[0][0].h, DXGI_FORMAT_R8G8B8A8_UNORM, layers_[1]) &&
+         MakeTex(pyramid_[0][0].w, pyramid_[0][0].h, DXGI_FORMAT_R8G8B8A8_UNORM, layers_[2]) &&
+         MakeTex(pyramid_[0][0].w, pyramid_[0][0].h, DXGI_FORMAT_R8G8B8A8_UNORM, chosen_[0]) &&
+         MakeTex(pyramid_[0][0].w, pyramid_[0][0].h, DXGI_FORMAT_R8G8B8A8_UNORM, chosen_[1]) &&
+         MakeBuf(std::max(pyramid_[0][0].w, pyramid_[0][0].h) * 12, window_);
     if (ok) {
         const UINT gw = pyramid_[0][1].w, gh = pyramid_[0][1].h;
         for (int i = 0; i < 2; ++i)
@@ -252,6 +284,26 @@ void FrameGen::Dispatch(ID3D11ComputeShader* cs, Params p, const Tex& grid,
     else ctx_->Dispatch((grid.w + 7) / 8, (grid.h + 7) / 8, 1);
     ctx_->CSSetShaderResources(0, kMaxInputs, noSrv);
     ctx_->CSSetUnorderedAccessViews(0, kMaxOutputs, noUav, nullptr);
+}
+
+// In a game the menu steps would find nothing, but asking for them takes time too. So
+// they only run while enough of the picture stands still, as it does before a menu moves.
+void FrameGen::LookForMenu() {
+    if (menuFor_ > 0) --menuFor_;
+    for (int i = 0; i < 4; ++i) {
+        D3D11_MAPPED_SUBRESOURCE m{};
+        if (!pending_[i] || FAILED(ctx_->Map(asked_[i].Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m)) || !m.pData) continue;
+        if (*static_cast<const UINT*>(m.pData)) menuFor_ = std::max(menuFor_, 120);
+        ctx_->Unmap(asked_[i].Get(), 0);
+        pending_[i] = false;
+    }
+    if (!pending_[askNow_]) {
+        const D3D11_BOX part{136, 0, 0, 140, 1, 1};
+        ctx_->CopySubresourceRegion(asked_[askNow_].Get(), 0, 0, 0, 0, ground_.buf.Get(), 0, &part);
+        pending_[askNow_] = true;
+        askNow_ = (askNow_ + 1) % 4;
+    }
+    menu_ = menuFor_ > 0;
 }
 
 // Coarse to fine: each level starts from the one above and corrects it. Both
@@ -376,7 +428,8 @@ bool FrameGen::Push(ID3D11Texture2D* frame, bool estimate) {
         for (int d = 0; d < 2; ++d) {
             const Tex* trusted = temp_[d];  // [1] is grid size
             const int top = std::min(levels_ - 1, 6);
-            Dispatch(trust_.Get(), p, mid_, {nullptr, nullptr, raw_[d].srv.Get(), raw_[d ^ 1].srv.Get()},
+            Dispatch(trust_.Get(), p, mid_, {nullptr, nullptr, raw_[d].srv.Get(), raw_[d ^ 1].srv.Get(),
+                      movingTex_[0].srv.Get(), flowTex_[d].srv.Get()},
                      {trusted[1].uav.Get()});
             for (int l = 2; l <= top; ++l)
                 Dispatch(pull_.Get(), p, trusted[l], {nullptr, nullptr, trusted[l - 1].srv.Get()}, {trusted[l].uav.Get()});
@@ -391,6 +444,21 @@ bool FrameGen::Push(ID3D11Texture2D* frame, bool estimate) {
                 Dispatch(plane_.Get(), p, mid_, {picks_.srv.Get(), guesses_.srv.Get()}, {ground_.uav.Get()}, 1);
             }
             p.flags = d ? kBack : 0;
+            const float nothing[4] = {};
+            // Is this a menu?
+            if (d == 0) {
+                const UINT none[4] = {};
+                ctx_->ClearUnorderedAccessViewUint(counts_.uav.Get(), none);
+                Dispatch(count_.Get(), p, mid_, {nullptr, nullptr, trusted[1].srv.Get(), nullptr, movingTex_[0].srv.Get()}, {counts_.uav.Get()});
+                Dispatch(findMenu_.Get(), p, mid_, {counts_.srv.Get()}, {ground_.uav.Get()}, 1);
+            }
+            Dispatch(makeBlocks_.Get(), p, blocks_[0],
+                     {nullptr, nullptr, trusted[1].srv.Get(), nullptr, movingTex_[0].srv.Get(), nullptr, nullptr, nullptr, nullptr, nullptr,
+                      ground_.srv.Get()},
+                     {blocks_[0].uav.Get()});
+            ctx_->ClearUnorderedAccessViewFloat(blocks_[1 + d].uav.Get(), nothing);
+            Dispatch(findLines_.Get(), p, blocks_[1 + d], {blocks_[0].srv.Get()}, {blocks_[1 + d].uav.Get(), ground_.uav.Get()},
+                     std::max(blocks_[1].w, blocks_[1].h));
             UseTints(d ? cur_ : prev, d ? prev : cur_);
             auto level = [&](int l) { return trusted[std::min(l, top)].srv.Get(); };
             const Tex* area = level_[0];  // the search is done with it
@@ -403,12 +471,28 @@ bool FrameGen::Push(ID3D11Texture2D* frame, bool estimate) {
                 Dispatch(pull_.Get(), p, area[l], {nullptr, nullptr, area[l - 1].srv.Get()}, {area[l].uav.Get()});
             Dispatch(check_.Get(), p, mid_,
                      {pyramid_[d ? cur_ : prev][0].srv.Get(), pyramid_[d ? prev : cur_][0].srv.Get(), raw_[d].srv.Get(),
-                      raw_[d ^ 1].srv.Get(), movingTex_[0].srv.Get(), level(1), level(2), level(3), level(4), level(5), ground_.srv.Get(),
+                      raw_[d ^ 1].srv.Get(), movingTex_[0].srv.Get(), level(1), level(3), level(4), level(5), blocks_[1 + d].srv.Get(), ground_.srv.Get(),
                       area[std::min(4, top)].srv.Get(), area[std::min(6, top)].srv.Get(), overlay_[overlayNow_].srv.Get()},
                      {area[1].uav.Get()});
             // Specks left over from all those decisions.
             Dispatch(median_.Get(), p, mid_, {nullptr, nullptr, area[1].srv.Get()}, {trusted[1].uav.Get()});
             Dispatch(median_.Get(), p, mid_, {nullptr, nullptr, trusted[1].srv.Get()}, {flowTex_[d].uav.Get()});
+        }
+        // The layers of a menu, for drawing.
+        p.flags = 0;
+        UseTints(prev, cur_);
+        LookForMenu();
+        if (menu_) {
+            Dispatch(makeLayers_.Get(), p, layers_[0],
+                     {pyramid_[prev][0].srv.Get(), pyramid_[cur_][0].srv.Get(), blocks_[1].srv.Get(), blocks_[2].srv.Get(), window_.srv.Get(),
+                      nullptr, nullptr, nullptr, nullptr, nullptr, ground_.srv.Get()},
+                     {layers_[0].uav.Get(), layers_[1].uav.Get()});
+            Dispatch(findWindow_.Get(), p, layers_[0],
+                     {layers_[0].srv.Get(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, ground_.srv.Get()},
+                     {window_.uav.Get()}, 60, (std::max(layers_[0].w, layers_[0].h) + 59) / 60);
+            Dispatch(makeBars_.Get(), p, layers_[2],
+                     {layers_[1].srv.Get(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, ground_.srv.Get()},
+                     {layers_[2].uav.Get()});
         }
         const UINT zero[4] = {};
         ctx_->ClearUnorderedAccessViewUint(stats_.uav.Get(), zero);
@@ -455,7 +539,7 @@ ID3D11ShaderResourceView* FrameGen::Render(float phase) {
     p.phase = phase;
     p.lumaSize[0] = float(pyramid_[0][0].w);
     p.lumaSize[1] = float(pyramid_[0][0].h);
-    p.flags = fast_ ? kFastWarp : 0;
+    p.flags = (fast_ ? kFastWarp : 0) | (menu_ ? kMenu : 0);
     const int wide = std::min(levels_ - 1, 5);  // still there from the last Push
     Dispatch(splat_.Get(), p, mid_,
              {nullptr, nullptr, flowTex_[0].srv.Get(), flowTex_[1].srv.Get(), nullptr, nullptr, nullptr, nullptr,
@@ -468,10 +552,19 @@ ID3D11ShaderResourceView* FrameGen::Render(float phase) {
               temp_[1][wide].srv.Get(), ground_.srv.Get(), nullptr, nullptr, overlay_[overlayNow_].srv.Get()},
              {midRaw_.uav.Get()});
     UseTints(-1, -1);
-    Dispatch(medianMid_.Get(), p, mid_, {nullptr, nullptr, midRaw_.srv.Get()}, {mid_.uav.Get()});
 
+    if (menu_) {  // what stands still, and what slides
+        Dispatch(choose_.Get(), p, chosen_[0],
+                 {colorSrv_[prev].Get(), colorSrv_[cur_].Get(), nullptr, nullptr, nullptr, layers_[0].srv.Get(), layers_[1].srv.Get(),
+                  layers_[2].srv.Get(), nullptr, nullptr, ground_.srv.Get()}, {chosen_[0].uav.Get()});
+        Dispatch(smooth_.Get(), p, chosen_[1],
+                 {chosen_[0].srv.Get(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, ground_.srv.Get()},
+                 {chosen_[1].uav.Get()});
+    }
+    Dispatch(medianMid_.Get(), p, mid_, {nullptr, nullptr, midRaw_.srv.Get()}, {mid_.uav.Get()});
     // Both frames moved to this moment, then the network picks between them.
-    DrawFull(warp_.Get(), {colorSrv_[prev].Get(), colorSrv_[cur_].Get(), mid_.srv.Get(), stats_.srv.Get(), cover_.srv.Get()},
+    DrawFull(warp_.Get(), {colorSrv_[prev].Get(), colorSrv_[cur_].Get(), mid_.srv.Get(), stats_.srv.Get(), cover_.srv.Get(),
+                           chosen_[1].srv.Get(), nullptr, nullptr, nullptr, nullptr, ground_.srv.Get()},
              {pairRtv_[0].Get(), pairRtv_[1].Get()});
     ID3D11ShaderResourceView *a = pairSrv_[0].Get(), *b = pairSrv_[1].Get();
     if (!fast_) {
