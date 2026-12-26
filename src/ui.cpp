@@ -4,7 +4,7 @@
 
 UiLayout LayoutBar(float width, float height, float s) {
     const float button = 40, slider = 112, gap = 2, divider = 12, pad = 6, margin = 20;
-    float barW = pad * 2 + button * 7 + slider + gap * 7 + divider;
+    float barW = pad * 2 + button * 8 + slider + gap * 8 + divider;
     // Shrink the whole bar on tiny windows instead of clipping it.
     s = std::min(s, (width - 16) / barW);
 
@@ -24,6 +24,7 @@ UiLayout LayoutBar(float width, float height, float s) {
     add(UiId::Volume, slider);
     x += divider * s;
     add(UiId::Screenshot, button);
+    add(UiId::Record, button);
     add(UiId::Smooth, button);
     add(UiId::Stats, button);
     add(UiId::Pin, button);
@@ -53,6 +54,7 @@ std::wstring Tooltip(UiId id, const UiState& s) {
         case UiId::Mute: return s.muted ? L"Unmute  (M)" : L"Mute  (M)";
         case UiId::Volume: return L"Volume " + std::to_wstring(int(s.volume * 100 + 0.5f)) + L"%  (scroll)";
         case UiId::Screenshot: return L"Screenshot  (S)";
+        case UiId::Record: return s.recording ? L"Stop recording  (R)" : L"Record  (R)";
         case UiId::Smooth: return s.smooth ? L"Turn off smooth motion  (G)" : L"Smooth motion: more fps, slight delay  (G)";
         case UiId::Stats: return L"Stats  (I)";
         case UiId::Pin: return s.onTop ? L"Stop keeping on top  (T)" : L"Keep on top  (T)";

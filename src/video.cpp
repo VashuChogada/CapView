@@ -1,4 +1,5 @@
 #include "video.h"
+#include "jpeg.h"
 #include <mfapi.h>
 #include <mferror.h>
 #include <avrt.h>
@@ -151,28 +152,56 @@ static VideoState Classify(HRESULT hr) {
     return VideoState::Error;
 }
 
-static void ReadOutputType(IMFSourceReader* reader, Frame& f) {
-    ComPtr<IMFMediaType> type;
-    if (FAILED(reader->GetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, &type))) return;
+static void ReadOutputType(IMFMediaType* type, Frame& f) {
     GUID sub{};
     type->GetGUID(MF_MT_SUBTYPE, &sub);
-    MFGetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, &f.width, &f.height);
+    MFGetAttributeSize(type, MF_MT_FRAME_SIZE, &f.width, &f.height);
     f.fmt = sub == MFVideoFormat_YUY2    ? PixFmt::YUY2
             : sub == MFVideoFormat_NV12  ? PixFmt::NV12
             : sub == MFVideoFormat_RGB32 ? PixFmt::RGB32
                                          : PixFmt::None;
-    f.stride = (LONG)(INT32)MFGetAttributeUINT32(type.Get(), MF_MT_DEFAULT_STRIDE, 0);
+    f.stride = (LONG)(INT32)MFGetAttributeUINT32(type, MF_MT_DEFAULT_STRIDE, 0);
     if (f.stride == 0) MFGetStrideForBitmapInfoHeader(sub.Data1, f.width, &f.stride);
-    f.nominalRange = MFGetAttributeUINT32(type.Get(), MF_MT_VIDEO_NOMINAL_RANGE, 0);
-    f.yuvMatrix = MFGetAttributeUINT32(type.Get(), MF_MT_YUV_MATRIX, 0);
+    f.nominalRange = MFGetAttributeUINT32(type, MF_MT_VIDEO_NOMINAL_RANGE, 0);
+    f.yuvMatrix = MFGetAttributeUINT32(type, MF_MT_YUV_MATRIX, 0);
     VideoMode m;
     m.subtype = sub;
     Log(L"video: output %s %ux%u stride %ld, nominal range %u, yuv matrix %u", m.Codec().c_str(), f.width, f.height,
         f.stride, f.nominalRange, f.yuvMatrix);
 }
 
-void VideoCapture::Start(FrameFn onFrame, HWND notifyWnd, UINT notifyMsg) {
+static void ReadOutputType(IMFSourceReader* reader, Frame& f) {
+    ComPtr<IMFMediaType> type;
+    if (SUCCEEDED(reader->GetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, &type)))
+        ReadOutputType(type.Get(), f);
+}
+
+// Hands a JPEG as it came from the card to the recorder.
+static void Record(Recorder* recorder, IMFSample* sample, const Frame& f, LONGLONG arrived) {
+    // When the card took it, unless that makes no sense.
+    LONGLONG time = arrived;
+    UINT64 device = 0;
+    if (SUCCEEDED(sample->GetUINT64(MFSampleExtension_DeviceTimestamp, &device)) &&
+        std::abs(LONGLONG(device) - arrived) < 2000000)
+        time = LONGLONG(device);
+    ComPtr<IMFMediaBuffer> buffer;
+    BYTE* data = nullptr;
+    DWORD size = 0;
+    if (FAILED(sample->ConvertToContiguousBuffer(&buffer)) || FAILED(buffer->Lock(&data, nullptr, &size))) return;
+    recorder->AddPicture(data, size, f.width, f.height, f.fps, f.hdMatrix, time);
+    buffer->Unlock();
+}
+
+static LONGLONG Now100ns() {
+    LARGE_INTEGER t, f;
+    QueryPerformanceCounter(&t);
+    QueryPerformanceFrequency(&f);
+    return t.QuadPart / f.QuadPart * 10000000 + t.QuadPart % f.QuadPart * 10000000 / f.QuadPart;
+}
+
+void VideoCapture::Start(FrameFn onFrame, Recorder* recorder, HWND notifyWnd, UINT notifyMsg) {
     onFrame_ = std::move(onFrame);
+    recorder_ = recorder;
     notifyWnd_ = notifyWnd;
     notifyMsg_ = notifyMsg;
     wake_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -230,6 +259,7 @@ void VideoCapture::Publish(VideoState s, const DeviceInfo* dev, HRESULT hr) {
         if (s != VideoState::Running) {
             status_.modes.clear();
             status_.mode = {};
+            status_.recordable = false;
         }
     }
     if (changed && notifyWnd_) PostMessageW(notifyWnd_, notifyMsg_, 0, 0);
@@ -379,7 +409,22 @@ HRESULT VideoCapture::StreamFrom(IMFMediaSource* source, const DeviceInfo& dev, 
     for (const GUID& g : {MFVideoFormat_YUY2, MFVideoFormat_NV12, MFVideoFormat_RGB32})
         if (std::find(outputs.begin(), outputs.end(), g) == outputs.end()) outputs.push_back(g);
     bool haveOutput = false;
+    // JPEGs: get them as they are and decode them here, so they can be recorded.
+    // Should that fail, let the reader do it.
+    std::unique_ptr<JpegDecoder> decoder;
+    if (mode.subtype == MFVideoFormat_MJPG) {
+        decoder = std::make_unique<JpegDecoder>();
+        hr = decoder->Open(types[idx].Get());
+        if (SUCCEEDED(hr))
+            hr = reader->SetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, types[idx].Get());
+        haveOutput = SUCCEEDED(hr);
+        if (!haveOutput) {
+            Log(L"video: can't decode the JPEGs ourselves, hr=0x%08X", hr);
+            decoder.reset();
+        }
+    }
     for (const GUID& sub : outputs) {
+        if (haveOutput) break;
         ComPtr<IMFMediaType> out;
         MFCreateMediaType(&out);
         out->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
@@ -402,7 +447,8 @@ HRESULT VideoCapture::StreamFrom(IMFMediaSource* source, const DeviceInfo& dev, 
     }
 
     Frame proto;
-    ReadOutputType(reader.Get(), proto);
+    if (decoder) ReadOutputType(decoder->OutputType(), proto);
+    else ReadOutputType(reader.Get(), proto);
     proto.mjpegSource = mode.subtype == MFVideoFormat_MJPG;
     proto.hdMatrix = IsMacroSilicon(dev.id);
     if (mode.Fps() > 1) proto.fps = float(mode.Fps());
@@ -410,6 +456,7 @@ HRESULT VideoCapture::StreamFrom(IMFMediaSource* source, const DeviceInfo& dev, 
         std::lock_guard<std::mutex> lock(mutex_);
         status_.modes = modes;
         status_.mode = mode;
+        status_.recordable = decoder != nullptr;
     }
     Publish(VideoState::Running, &dev);
     if (notifyWnd_) PostMessageW(notifyWnd_, notifyMsg_, 0, 0);  // mode list changed even if state didn't
@@ -422,6 +469,7 @@ HRESULT VideoCapture::StreamFrom(IMFMediaSource* source, const DeviceInfo& dev, 
     UINT64 frames = 0;
     ULONGLONG statStart = 0;
     bool checked = !canFallBack;
+    UINT broken = 0;  // JPEGs in a row that couldn't be decoded
     while (!stop_ && !restart_) {
         DWORD stream = 0, flags = 0;
         LONGLONG ts = 0;
@@ -429,8 +477,23 @@ HRESULT VideoCapture::StreamFrom(IMFMediaSource* source, const DeviceInfo& dev, 
         hr = reader->ReadSample((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &stream, &flags, &ts, &sample);
         if (FAILED(hr)) return hr;
         if (flags & (MF_SOURCE_READERF_ERROR | MF_SOURCE_READERF_ENDOFSTREAM)) return MF_E_END_OF_STREAM;
-        if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) ReadOutputType(reader.Get(), proto);
+        if ((flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) && !decoder) ReadOutputType(reader.Get(), proto);
         if (!sample) continue;
+        if (decoder) {
+            if (recorder_) Record(recorder_, sample.Get(), proto, Now100ns());
+            IMFMediaType* const before = decoder->OutputType();
+            ComPtr<IMFSample> picture;
+            hr = decoder->Decode(sample.Get(), picture);
+            if (decoder->OutputType() != before && decoder->OutputType()) ReadOutputType(decoder->OutputType(), proto);
+            if (FAILED(hr) && hr != MF_E_TRANSFORM_NEED_MORE_INPUT) {
+                if (!broken++) Log(L"video: a picture couldn't be decoded, hr=0x%08X", hr);
+                if (broken > 60) return hr;
+                continue;
+            }
+            if (!picture) continue;
+            broken = 0;
+            sample = picture;
+        }
         Frame f = proto;
         QueryPerformanceCounter(reinterpret_cast<LARGE_INTEGER*>(&f.time));
         f.sample = std::move(sample);

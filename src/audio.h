@@ -1,5 +1,6 @@
 #pragma once
 #include "common.h"
+#include "recorder.h"
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <thread>
@@ -17,7 +18,7 @@ public:
         std::wstring input, output;
     };
 
-    void Start(HWND notifyWnd, UINT notifyMsg);
+    void Start(Recorder* recorder, HWND notifyWnd, UINT notifyMsg);
     void Stop();
     void SetInput(const std::wstring& name);        // L"" = automatic, L"off" = disabled
     void SetVideoHint(const std::wstring& symlink);  // lets "automatic" pair with the video device
@@ -34,6 +35,7 @@ private:
     HRESULT Stream(IMMDevice* in, IMMDevice* out);
     void Publish(AudioState s, const std::wstring& in = L"", const std::wstring& out = L"");
 
+    Recorder* recorder_ = nullptr;
     HWND notifyWnd_ = nullptr;
     UINT notifyMsg_ = 0;
     std::thread thread_;

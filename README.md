@@ -22,6 +22,7 @@ Move the mouse to show the controls. Hover any button to see what it does.
 | Mute | `M` |
 | Smooth motion | `G` (frame generation, see below) |
 | Screenshot | `S` (saved to Pictures › CapView) |
+| Record | `R` to start and stop (saved to Videos › CapView) |
 | Settings | Right-click |
 
 Settings let you pick the video/audio source, quality, and scaling.
@@ -58,6 +59,15 @@ plays at 120, 144, 165… fps. 30 fps games are detected and smoothed too, even 
   millisecond counts.
 - With several monitors, it follows the one CapView is on.
 - Press `I` to see what it's doing.
+
+## Recording
+
+Press `R` to record and `R` again to stop. The file holds exactly what the capture card
+sent, picture and sound, so nothing is lost and your PC hardly notices. Smooth motion,
+scaling and the controls are not in it. It takes about 1.3 GB per minute at 1080p60;
+recording stops by itself when the drive is almost full. Files are `.mkv`: open them
+with VLC or edit them in most video editors. Cards that send uncompressed video can't
+be recorded yet.
 
 ## Build it yourself
 

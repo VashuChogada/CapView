@@ -79,6 +79,7 @@ private:
     void DrawOverlay(float osdAlpha);
     void DrawBar();
     void DrawStats();
+    void DrawRecording();
     void DrawText(const std::wstring& text, IDWriteTextFormat* fmt, float l, float t, float r, float b,
                   D2D1_COLOR_F color);
     void DrawPill(const std::wstring& text, IDWriteTextFormat* fmt, float x, float y, float alpha, bool alignRight);

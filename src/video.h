@@ -1,5 +1,6 @@
 #pragma once
 #include "common.h"
+#include "recorder.h"
 #include <mfidl.h>
 #include <mfreadwrite.h>
 #include <thread>
@@ -33,9 +34,10 @@ public:
         VideoMode mode;
         std::vector<VideoMode> modes;
         HRESULT lastError = S_OK;
+        bool recordable = false;  // the card's own pictures pass through our hands
     };
 
-    void Start(FrameFn onFrame, HWND notifyWnd, UINT notifyMsg);
+    void Start(FrameFn onFrame, Recorder* recorder, HWND notifyWnd, UINT notifyMsg);
     void Stop();
     // L"" means automatic for both.
     void Select(const std::wstring& device, const std::wstring& modeKey);
@@ -52,6 +54,7 @@ private:
     void InterruptSource();
 
     FrameFn onFrame_;
+    Recorder* recorder_ = nullptr;
     HWND notifyWnd_ = nullptr;
     UINT notifyMsg_ = 0;
     std::thread thread_;
