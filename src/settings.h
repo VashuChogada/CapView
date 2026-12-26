@@ -13,7 +13,10 @@ struct Settings {
     bool allowTearing = false;
     bool fullscreen = false;
     bool showStats = false;
-    int scaling = 0;  // Scaling: 0 sharp, 1 smooth, 2 pixel
+    bool smoothMotion = false;  // frame generation
+    int scaling = 0;  // Scaling: 0 sharp, 1 smooth, 2 pixel, 3 enhanced, 4 AI
+    int sharpness = 70;         // percent, for enhanced and AI scaling
+    int aiHeight = 0;           // AI scaling output: 0 = match the window, else 1080, 1440 or 2160 lines
     bool hasWindow = false;
     RECT window{};
     bool maximized = false;

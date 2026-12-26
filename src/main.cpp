@@ -21,11 +21,21 @@ enum : UINT {
     ID_SCALE_SHARP,
     ID_SCALE_SMOOTH,
     ID_SCALE_PIXEL,
+    ID_SCALE_ENHANCED,
+    ID_SCALE_AI,
+    ID_AI_WINDOW,
+    ID_AI_1080,
+    ID_AI_1440,
+    ID_AI_2160,
+    ID_SMOOTH,
+    ID_RECORD,
+    ID_OPEN_RECORDINGS,
     ID_ASPECT,
     ID_TEARING,
     ID_OPEN_SCREENSHOTS,
     ID_OPEN_LOG,
     ID_EXIT,
+    ID_SHARP_BASE = 500,  // + percent
     ID_VIDEO_BASE = 1000,
     ID_MODE_BASE = 2000,
     ID_AUDIO_BASE = 3000,
@@ -36,6 +46,7 @@ static const ULONGLONG kIdleMs = 2500;  // hide the bar and cursor after this lo
 
 static HWND g_hwnd;
 static Settings g_set;
+static Recorder g_recorder;  // outlives the two that feed it
 static VideoCapture g_video;
 static AudioBridge g_audio;
 static Renderer g_renderer;
@@ -60,7 +71,8 @@ static UiLayout CurrentLayout() {
 }
 
 static void PushOptions() {
-    g_renderer.SetOptions(g_set.keepAspect, g_set.allowTearing, Scaling(g_set.scaling));
+    g_renderer.SetOptions(g_set.keepAspect, g_set.allowTearing, Scaling(g_set.scaling), g_set.sharpness / 100.0f,
+                          g_set.aiHeight, g_set.smoothMotion);
 }
 
 static void PushUi() {
@@ -69,6 +81,7 @@ static void PushUi() {
     g_ui.fullscreen = g_fullscreen;
     g_ui.onTop = g_set.alwaysOnTop;
     g_ui.stats = g_set.showStats;
+    g_ui.smooth = g_set.smoothMotion;
     g_renderer.SetUi(g_ui);
 }
 
@@ -152,6 +165,45 @@ static void ToggleTopmost() {
 static void ToggleStats() {
     g_set.showStats = !g_set.showStats;
     PushUi();
+}
+
+static void ToggleSmooth() {
+    g_set.smoothMotion = !g_set.smoothMotion;
+    g_renderer.ShowOsd(g_set.smoothMotion ? L"Smooth motion on" : L"Smooth motion off");
+    PushOptions();
+    PushUi();
+}
+
+// Shows how the recording is doing.
+static void UpdateRecording() {
+    const Recorder::Status r = g_recorder.GetStatus();
+    wchar_t text[64] = L"";
+    if (r.on) swprintf_s(text, L"%d:%02d  ·  %.1f GB", int(r.seconds) / 60, int(r.seconds) % 60, r.bytes / double(1 << 30));
+    if (r.on == g_ui.recording && g_ui.recordText == text) return;
+    g_ui.recording = r.on;
+    g_ui.recordText = text;
+    PushUi();
+}
+
+static void ToggleRecording() {
+    if (g_recorder.GetStatus().on) {
+        g_recorder.Stop(false);  // says so itself when the file is finished
+    } else if (!g_videoRunning) {
+        g_renderer.ShowOsd(L"Nothing to record yet");
+    } else if (!g_video.GetStatus().recordable) {
+        g_renderer.ShowOsd(L"Can't record: this card sends uncompressed video");
+    } else {
+        g_recorder.Start(RecordingDir() + TimedName() + L".mkv", [](const std::wstring& m) { g_renderer.ShowOsd(m); });
+        g_renderer.ShowOsd(L"Recording  (R to stop)");
+    }
+    UpdateRecording();
+}
+
+static void SetSharpness(int percent) {
+    g_set.sharpness = std::clamp(percent, 0, 100);
+    g_renderer.ShowOsd(g_set.scaling >= 3 ? L"Sharpness " + std::to_wstring(g_set.sharpness) + L"%"
+                                          : L"Sharpness needs Enhanced or AI scaling (right-click › Scaling)");
+    PushOptions();
 }
 
 static void ToggleAspect() {
@@ -255,8 +307,22 @@ static void ShowSettingsMenu(int x, int y, bool aboveAnchor) {
 
     HMENU scaling = CreatePopupMenu();
     item(scaling, ID_SCALE_SHARP, L"Sharp  (best when enlarging)", g_set.scaling == 0);
+    item(scaling, ID_SCALE_AI, L"AI  (cleans up cheap capture cards, uses more GPU)", g_set.scaling == 4);
+    item(scaling, ID_SCALE_ENHANCED, L"Enhanced  (cleaner edges, crisper detail)", g_set.scaling == 3);
     item(scaling, ID_SCALE_SMOOTH, L"Smooth", g_set.scaling == 1);
     item(scaling, ID_SCALE_PIXEL, L"Pixel-perfect", g_set.scaling == 2);
+
+    HMENU ai = CreatePopupMenu();
+    item(ai, ID_AI_WINDOW, L"Match the window  (best)", g_set.aiHeight == 0);
+    item(ai, ID_AI_1080, L"1080p  (clean-up only, lightest)", g_set.aiHeight == 1080);
+    item(ai, ID_AI_1440, L"1440p", g_set.aiHeight == 1440);
+    item(ai, ID_AI_2160, L"4K", g_set.aiHeight == 2160);
+
+    HMENU sharp = CreatePopupMenu();
+    for (int percent : {0, 30, 50, 70, 85, 100})
+        item(sharp, ID_SHARP_BASE + percent, percent ? std::to_wstring(percent) + L"%" : L"Off", g_set.sharpness == percent);
+    AppendMenuW(sharp, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(sharp, MF_STRING | MF_GRAYED, 0, L"Fine-tune with the [ and ] keys");
 
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)video, L"Video source");
@@ -264,10 +330,15 @@ static void ShowSettingsMenu(int x, int y, bool aboveAnchor) {
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)audio, L"Audio source");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)scaling, L"Scaling");
+    AppendMenuW(menu, MF_POPUP | (g_set.scaling == 4 ? 0 : MF_GRAYED), (UINT_PTR)ai, L"AI resolution");
+    AppendMenuW(menu, MF_POPUP | (g_set.scaling >= 3 ? 0 : MF_GRAYED), (UINT_PTR)sharp, L"Sharpness");
+    item(menu, ID_SMOOTH, L"Smooth motion (frame generation)\tG", g_set.smoothMotion);
     item(menu, ID_ASPECT, L"Keep aspect ratio\tA", g_set.keepAspect);
     item(menu, ID_TEARING, L"Lowest latency (may tear)", g_set.allowTearing);
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    item(menu, ID_RECORD, g_ui.recording ? L"Stop recording\tR" : L"Record\tR", false);
     item(menu, ID_OPEN_SCREENSHOTS, L"Open screenshots folder", false);
+    item(menu, ID_OPEN_RECORDINGS, L"Open recordings folder", false);
     item(menu, ID_OPEN_LOG, L"Open log file", false);
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     item(menu, ID_EXIT, L"Exit", false);
@@ -294,15 +365,26 @@ static void ShowSettingsMenu(int x, int y, bool aboveAnchor) {
                (cmd >= ID_AUDIO_BASE && cmd < ID_AUDIO_BASE + inputs.size())) {
         g_set.audioDevice = cmd == ID_AUDIO_AUTO ? L"" : cmd == ID_AUDIO_OFF ? L"off" : inputs[cmd - ID_AUDIO_BASE];
         g_audio.SetInput(g_set.audioDevice);
-    } else if (cmd >= ID_SCALE_SHARP && cmd <= ID_SCALE_PIXEL) {
+    } else if (cmd >= ID_SCALE_SHARP && cmd <= ID_SCALE_AI) {
         g_set.scaling = int(cmd - ID_SCALE_SHARP);
         PushOptions();
+    } else if (cmd >= ID_AI_WINDOW && cmd <= ID_AI_2160) {
+        const int heights[] = {0, 1080, 1440, 2160};
+        g_set.aiHeight = heights[cmd - ID_AI_WINDOW];
+        PushOptions();
+    } else if (cmd >= ID_SHARP_BASE && cmd <= ID_SHARP_BASE + 100) {
+        SetSharpness(int(cmd - ID_SHARP_BASE));
     } else {
         switch (cmd) {
             case ID_ASPECT: ToggleAspect(); break;
+            case ID_SMOOTH: ToggleSmooth(); break;
             case ID_TEARING: g_set.allowTearing = !g_set.allowTearing; PushOptions(); break;
             case ID_OPEN_SCREENSHOTS:
                 ShellExecuteW(nullptr, L"open", ScreenshotDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                break;
+            case ID_RECORD: ToggleRecording(); break;
+            case ID_OPEN_RECORDINGS:
+                ShellExecuteW(nullptr, L"open", RecordingDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                 break;
             case ID_OPEN_LOG: ShellExecuteW(nullptr, L"open", LogPath().c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
             case ID_EXIT: PostMessageW(g_hwnd, WM_CLOSE, 0, 0); break;
@@ -317,6 +399,8 @@ static void Activate(UiId id) {
     switch (id) {
         case UiId::Mute: ToggleMute(); break;
         case UiId::Screenshot: g_renderer.RequestScreenshot(); break;
+        case UiId::Record: ToggleRecording(); break;
+        case UiId::Smooth: ToggleSmooth(); break;
         case UiId::Stats: ToggleStats(); break;
         case UiId::Pin: ToggleTopmost(); break;
         case UiId::Fullscreen: SetFullscreen(!g_fullscreen); break;
@@ -404,7 +488,11 @@ static bool OnKey(WPARAM key) {
         case 'A': ToggleAspect(); return true;
         case 'T': ToggleTopmost(); return true;
         case 'S': g_renderer.RequestScreenshot(); return true;
+        case 'R': ToggleRecording(); return true;
         case 'I': ToggleStats(); return true;
+        case 'G': ToggleSmooth(); return true;
+        case VK_OEM_4: SetSharpness(g_set.sharpness - 10); return true;  // [
+        case VK_OEM_6: SetSharpness(g_set.sharpness + 10); return true;  // ]
     }
     return false;
 }
@@ -461,7 +549,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetVolume(g_set.volume + (GET_WHEEL_DELTA_WPARAM(wp) > 0 ? 0.05f : -0.05f), true);
             return 0;
         case WM_TIMER:
-            if (wp == kUiTimer) RefreshBar();
+            if (wp == kUiTimer) {
+                RefreshBar();
+                UpdateRecording();
+                g_audio.SetDelay(g_renderer.PictureDelay());
+            }
             return 0;
         case WM_SETCURSOR:
             if (LOWORD(lp) == HTCLIENT) {
@@ -489,6 +581,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ShowWindow(hwnd, SW_HIDE);
             g_video.Stop();
             g_audio.Stop();
+            g_recorder.Stop(true);
             g_renderer.Shutdown();
             DestroyWindow(hwnd);
             return 0;
@@ -558,9 +651,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int showCmd) {
     g_audio.SetVolume(g_set.volume);
     g_audio.SetMute(g_set.muted);
     g_audio.SetInput(g_set.audioDevice);
-    g_audio.Start(g_hwnd, WM_APP_AUDIO);
+    g_audio.Start(&g_recorder, g_hwnd, WM_APP_AUDIO);
     g_video.Select(g_set.videoDevice, g_set.modeKey);
-    g_video.Start([](Frame&& f) { g_renderer.SubmitFrame(std::move(f)); }, g_hwnd, WM_APP_VIDEO);
+    g_video.Start([](Frame&& f) { g_renderer.SubmitFrame(std::move(f)); }, &g_recorder, g_hwnd, WM_APP_VIDEO);
 
     ShowWindow(g_hwnd, g_set.maximized ? SW_SHOWMAXIMIZED : showCmd);
     if (g_set.alwaysOnTop) ApplyTopmost();

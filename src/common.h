@@ -21,9 +21,12 @@ void LogInit();
 void Log(const wchar_t* fmt, ...);
 std::wstring LogPath();
 
-// %APPDATA%\CapView and Pictures\CapView, created on demand.
+// %APPDATA%\CapView, Pictures\CapView and Videos\CapView, created on demand.
 std::wstring AppDataDir();
 std::wstring ScreenshotDir();
+std::wstring RecordingDir();
+// \CapView 2025-12-31 23.59.59, for a file made now.
+std::wstring TimedName();
 
 std::wstring Lower(std::wstring s);
 

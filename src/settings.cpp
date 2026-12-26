@@ -34,7 +34,10 @@ void Settings::Load() {
     allowTearing = ReadInt(ini, L"AllowTearing", 0) != 0;
     fullscreen = ReadInt(ini, L"Fullscreen", 0) != 0;
     showStats = ReadInt(ini, L"ShowStats", 0) != 0;
-    scaling = std::clamp(ReadInt(ini, L"Scaling", 0), 0, 2);
+    scaling = std::clamp(ReadInt(ini, L"Scaling", 0), 0, 4);
+    sharpness = std::clamp(ReadInt(ini, L"Sharpness", 70), 0, 100);
+    aiHeight = std::clamp(ReadInt(ini, L"AiHeight", 0), 0, 2160);
+    smoothMotion = ReadInt(ini, L"SmoothMotion", 0) != 0;
     std::wstring rect = ReadStr(ini, L"Window");
     hasWindow = swscanf_s(rect.c_str(), L"%ld,%ld,%ld,%ld", &window.left, &window.top, &window.right,
                           &window.bottom) == 4 &&
@@ -55,6 +58,9 @@ void Settings::Save() const {
     WriteInt(ini, L"Fullscreen", fullscreen);
     WriteInt(ini, L"ShowStats", showStats);
     WriteInt(ini, L"Scaling", scaling);
+    WriteInt(ini, L"Sharpness", sharpness);
+    WriteInt(ini, L"AiHeight", aiHeight);
+    WriteInt(ini, L"SmoothMotion", smoothMotion);
     if (hasWindow) {
         wchar_t buf[96];
         swprintf_s(buf, L"%ld,%ld,%ld,%ld", window.left, window.top, window.right, window.bottom);
