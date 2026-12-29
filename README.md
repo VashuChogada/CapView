@@ -70,6 +70,11 @@ Install Visual Studio with the "Desktop development with C++" workload and run `
 For a new release, change the version in `src/version.h`, commit, and push a matching tag
 such as `v0.3.0`. GitHub builds it and puts up the release.
 
+## Helping out
+
+AI scaling and smooth motion each use a small neural network that you can train on a normal PC.
+If you'd like to try and beat the current ones, [CONTRIBUTING.md](CONTRIBUTING.md) explains how.
+
 ## License
 
 [MIT](LICENSE)
