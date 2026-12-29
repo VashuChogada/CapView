@@ -3,8 +3,8 @@
 #include <cmath>
 
 UiLayout LayoutBar(float width, float height, float s) {
-    const float button = 40, slider = 112, gap = 2, divider = 12, pad = 6, margin = 20;
-    float barW = pad * 2 + button * 8 + slider + gap * 8 + divider;
+    const float button = 40, slider = 112, gap = 2, divider = 13, pad = 6, margin = 20;
+    float barW = pad * 2 + button * 8 + slider + gap * 8 + divider * 3;
     // Shrink the whole bar on tiny windows instead of clipping it.
     s = std::min(s, (width - 16) / barW);
 
@@ -20,14 +20,20 @@ UiLayout LayoutBar(float width, float height, float s) {
         l.items.push_back({id, {x, y, x + w * s, y + button * s}});
         x += (w + gap) * s;
     };
+    auto divide = [&] {
+        l.dividers.push_back(x + (divider - gap) / 2 * s);
+        x += divider * s;
+    };
     add(UiId::Mute, button);
     add(UiId::Volume, slider);
-    x += divider * s;
+    divide();
     add(UiId::Screenshot, button);
     add(UiId::Record, button);
+    divide();
     add(UiId::Smooth, button);
     add(UiId::Stats, button);
     add(UiId::Pin, button);
+    divide();
     add(UiId::Settings, button);
     add(UiId::Fullscreen, button);
 
@@ -55,7 +61,7 @@ std::wstring Tooltip(UiId id, const UiState& s) {
         case UiId::Volume: return L"Volume " + std::to_wstring(int(s.volume * 100 + 0.5f)) + L"%  (scroll)";
         case UiId::Screenshot: return L"Screenshot  (S)";
         case UiId::Record: return s.recording ? L"Stop recording  (R)" : L"Record  (R)";
-        case UiId::Smooth: return s.smooth ? L"Turn off smooth motion  (G)" : L"Smooth motion: more fps, slight delay  (G)";
+        case UiId::Smooth: return s.smooth ? L"Turn off smooth motion  (G)" : L"Smooth motion  (G)";
         case UiId::Stats: return L"Stats  (I)";
         case UiId::Pin: return s.onTop ? L"Stop keeping on top  (T)" : L"Keep on top  (T)";
         case UiId::Settings: return L"Settings";

@@ -993,12 +993,17 @@ void Renderer::DrawBar() {
     const float s = scale_, a = barAlpha_;
     const UiState& ui = cur_.ui;
     const UiLayout L = LayoutBar(float(bbW_), float(bbH_), s);
-    const float radius = L.bar.H() / 2;
+    const float radius = 10 * s;
 
     brush_->SetColor({0.06f, 0.06f, 0.08f, 0.72f * a});
     d2dTarget_->FillRoundedRectangle({ToD2D(L.bar), radius, radius}, brush_.Get());
     brush_->SetColor(White(0.08f * a));
     d2dTarget_->DrawRoundedRectangle({ToD2D(L.bar), radius, radius}, brush_.Get(), 1.0f);
+
+    brush_->SetColor(White(0.12f * a));
+    for (float x : L.dividers)
+        d2dTarget_->FillRectangle(D2D1::RectF(x - 0.5f * s, L.bar.t + 16 * s, x + 0.5f * s, L.bar.b - 16 * s),
+                                  brush_.Get());
 
     for (const UiItem& item : L.items) {
         const RectF& r = item.rect;
@@ -1024,22 +1029,17 @@ void Renderer::DrawBar() {
             d2dTarget_->FillEllipse({{knobX, cy}, knob, knob}, brush_.Get());
             continue;
         }
-        if (ui.hover == item.id) {
-            brush_->SetColor(White((ui.pressed == item.id ? 0.24f : 0.13f) * a));
-            const float rr = r.H() / 2 - 2 * s;
-            d2dTarget_->FillEllipse({{cx, cy}, rr, rr}, brush_.Get());
-        }
         const wchar_t* glyph = L"";
-        bool on = false;
+        bool on = false, red = false;  // red is only for muted and recording
         switch (item.id) {
             case UiId::Mute:
                 glyph = ui.muted ? Glyph::Mute : ui.volume < 0.01f ? Glyph::Volume0
                                              : ui.volume < 0.5f    ? Glyph::Volume1
                                                                    : Glyph::Volume3;
-                on = ui.muted;
+                red = ui.muted;
                 break;
             case UiId::Screenshot: glyph = Glyph::Camera; break;
-            case UiId::Record: glyph = L"\xE7C8"; on = ui.recording; break;
+            case UiId::Record: glyph = L"\xE7C8"; red = ui.recording; break;
             case UiId::Smooth: glyph = L"\xEC4A"; on = ui.smooth; break;  // speedometer
             case UiId::Stats: glyph = Glyph::Info; on = ui.stats; break;
             case UiId::Pin: glyph = Glyph::Pin; on = ui.onTop; break;
@@ -1047,7 +1047,14 @@ void Renderer::DrawBar() {
             case UiId::Fullscreen: glyph = ui.fullscreen ? Glyph::BackToWindow : Glyph::FullScreen; break;
             default: break;
         }
-        D2D1_COLOR_F color = on ? kAccent : White(0.92f);
+        const float back = (on ? 0.16f : 0.0f) + (ui.hover != item.id ? 0.0f : ui.pressed == item.id ? 0.2f : 0.1f);
+        if (back > 0) {
+            const float half = r.H() / 2 - 2 * s;
+            brush_->SetColor(White(back * a));
+            d2dTarget_->FillRoundedRectangle({D2D1::RectF(cx - half, cy - half, cx + half, cy + half), 6 * s, 6 * s},
+                                             brush_.Get());
+        }
+        D2D1_COLOR_F color = red ? kAccent : White(on ? 1.0f : 0.8f);
         color.a *= a;
         DrawText(glyph, iconFmt_.Get(), r.l, r.t, r.r, r.b, color);
     }

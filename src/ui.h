@@ -25,6 +25,7 @@ struct UiItem {
 struct UiLayout {
     RectF bar;
     std::vector<UiItem> items;
+    std::vector<float> dividers;  // x of the lines between groups
     RectF track;  // volume slider track, inside the Volume item
 };
 

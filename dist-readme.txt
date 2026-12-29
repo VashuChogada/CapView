@@ -20,7 +20,7 @@ Nothing showing?
 - "Capture card is busy": close OBS / Discord / browser tabs using it.
 - "Windows is blocking camera access": Settings > Privacy & security >
   Camera > turn on "Let desktop apps access your camera".
-- Still stuck: right-click > Open log file, and send that file to whoever
+- Still stuck: right-click > Open > Log file, and send that file to whoever
   gave you CapView.
 
 Requires Windows 10 or 11 (64-bit).

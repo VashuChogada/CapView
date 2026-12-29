@@ -202,7 +202,7 @@ static void ToggleRecording() {
 static void SetSharpness(int percent) {
     g_set.sharpness = std::clamp(percent, 0, 100);
     g_renderer.ShowOsd(g_set.scaling >= 3 ? L"Sharpness " + std::to_wstring(g_set.sharpness) + L"%"
-                                          : L"Sharpness needs Enhanced or AI scaling (right-click › Scaling)");
+                                          : L"Sharpness needs Enhanced or AI scaling");
     PushOptions();
 }
 
@@ -270,6 +270,22 @@ static void UpdateStatus() {
 
 // ---------------------------------------------------------------- settings menu
 
+// Dark menus, to match the rest of the window. Windows has no official switch for
+// this; Explorer uses these two uxtheme functions, which only have numbers.
+static void UseDarkMenus() {
+    using GetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
+    auto getVersion = reinterpret_cast<GetVersionFn>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion"));
+    OSVERSIONINFOW os = {sizeof(os)};
+    if (!getVersion || getVersion(&os) != 0 || os.dwBuildNumber < 18362) return;  // Windows 10 1903
+    HMODULE theme = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!theme) return;
+    auto setAppMode = reinterpret_cast<int(WINAPI*)(int)>(GetProcAddress(theme, MAKEINTRESOURCEA(135)));
+    auto flushMenus = reinterpret_cast<void(WINAPI*)()>(GetProcAddress(theme, MAKEINTRESOURCEA(136)));
+    if (!setAppMode || !flushMenus) return;
+    setAppMode(2);  // always dark
+    flushMenus();
+}
+
 static void ShowSettingsMenu(int x, int y, bool aboveAnchor) {
     const VideoCapture::Status vs = g_video.GetStatus();
     const AudioBridge::Status as = g_audio.GetStatus();
@@ -279,68 +295,75 @@ static void ShowSettingsMenu(int x, int y, bool aboveAnchor) {
     auto item = [](HMENU m, UINT id, const std::wstring& text, bool checked) {
         AppendMenuW(m, MF_STRING | (checked ? MF_CHECKED : 0), id, text.c_str());
     };
-    auto active = [](bool is) { return is ? std::wstring(L"   (in use)") : std::wstring(); };
+    // "Automatic" says what it picked.
+    auto automatic = [](const std::wstring& picked) {
+        return picked.empty() ? std::wstring(L"Automatic") : L"Automatic (" + picked + L")";
+    };
 
     HMENU video = CreatePopupMenu();
-    item(video, ID_VIDEO_AUTO, L"Automatic", g_set.videoDevice.empty());
-    AppendMenuW(video, MF_SEPARATOR, 0, nullptr);
+    item(video, ID_VIDEO_AUTO, automatic(g_videoRunning && g_set.videoDevice.empty() ? vs.device : L""),
+         g_set.videoDevice.empty());
+    if (!devices.empty()) AppendMenuW(video, MF_SEPARATOR, 0, nullptr);
     for (size_t i = 0; i < devices.size() && i < 100; ++i)
-        item(video, ID_VIDEO_BASE + UINT(i), devices[i].name + active(g_videoRunning && devices[i].id == vs.symlink),
-             g_set.videoDevice == devices[i].name);
+        item(video, ID_VIDEO_BASE + UINT(i), devices[i].name, g_set.videoDevice == devices[i].name);
 
     HMENU quality = CreatePopupMenu();
-    item(quality, ID_MODE_AUTO,
-         g_videoRunning && g_set.modeKey.empty() ? L"Automatic  (" + vs.mode.Label() + L")" : L"Automatic",
+    item(quality, ID_MODE_AUTO, automatic(g_videoRunning && g_set.modeKey.empty() ? vs.mode.Short() : L""),
          g_set.modeKey.empty());
-    AppendMenuW(quality, MF_SEPARATOR, 0, nullptr);
-    if (qualities.empty()) AppendMenuW(quality, MF_STRING | MF_GRAYED, 0, L"Connect a capture card first");
+    if (!qualities.empty()) AppendMenuW(quality, MF_SEPARATOR, 0, nullptr);
     for (size_t i = 0; i < qualities.size() && i < 100; ++i)
         item(quality, ID_MODE_BASE + UINT(i), qualities[i].Label(), g_set.modeKey == qualities[i].Key());
 
     HMENU audio = CreatePopupMenu();
-    item(audio, ID_AUDIO_AUTO, L"Automatic", g_set.audioDevice.empty());
+    item(audio, ID_AUDIO_AUTO,
+         automatic(as.state == AudioState::Running && g_set.audioDevice.empty() ? as.input : L""),
+         g_set.audioDevice.empty());
     item(audio, ID_AUDIO_OFF, L"Off", g_set.audioDevice == L"off");
-    AppendMenuW(audio, MF_SEPARATOR, 0, nullptr);
+    if (!inputs.empty()) AppendMenuW(audio, MF_SEPARATOR, 0, nullptr);
     for (size_t i = 0; i < inputs.size() && i < 100; ++i)
-        item(audio, ID_AUDIO_BASE + UINT(i), inputs[i] + active(as.state == AudioState::Running && inputs[i] == as.input),
-             g_set.audioDevice == inputs[i]);
+        item(audio, ID_AUDIO_BASE + UINT(i), inputs[i], g_set.audioDevice == inputs[i]);
 
+    // Sharpness and output size only show up for the modes that use them.
     HMENU scaling = CreatePopupMenu();
-    item(scaling, ID_SCALE_SHARP, L"Sharp  (best when enlarging)", g_set.scaling == 0);
-    item(scaling, ID_SCALE_AI, L"AI  (cleans up cheap capture cards, uses more GPU)", g_set.scaling == 4);
-    item(scaling, ID_SCALE_ENHANCED, L"Enhanced  (cleaner edges, crisper detail)", g_set.scaling == 3);
+    item(scaling, ID_SCALE_SHARP, L"Sharp", g_set.scaling == 0);
     item(scaling, ID_SCALE_SMOOTH, L"Smooth", g_set.scaling == 1);
-    item(scaling, ID_SCALE_PIXEL, L"Pixel-perfect", g_set.scaling == 2);
+    item(scaling, ID_SCALE_PIXEL, L"Pixel perfect", g_set.scaling == 2);
+    item(scaling, ID_SCALE_ENHANCED, L"Enhanced", g_set.scaling == 3);
+    item(scaling, ID_SCALE_AI, L"AI", g_set.scaling == 4);
+    if (g_set.scaling >= 3) {
+        AppendMenuW(scaling, MF_SEPARATOR, 0, nullptr);
+        HMENU sharp = CreatePopupMenu();
+        for (int percent : {0, 30, 50, 70, 85, 100})
+            item(sharp, ID_SHARP_BASE + percent, percent ? std::to_wstring(percent) + L"%" : L"Off",
+                 g_set.sharpness == percent);
+        AppendMenuW(scaling, MF_POPUP, (UINT_PTR)sharp, L"Sharpness");
+    }
+    if (g_set.scaling == 4) {
+        HMENU ai = CreatePopupMenu();
+        item(ai, ID_AI_WINDOW, L"Window size", g_set.aiHeight == 0);
+        item(ai, ID_AI_1080, L"1080p", g_set.aiHeight == 1080);
+        item(ai, ID_AI_1440, L"1440p", g_set.aiHeight == 1440);
+        item(ai, ID_AI_2160, L"4K", g_set.aiHeight == 2160);
+        AppendMenuW(scaling, MF_POPUP, (UINT_PTR)ai, L"Output size");
+    }
 
-    HMENU ai = CreatePopupMenu();
-    item(ai, ID_AI_WINDOW, L"Match the window  (best)", g_set.aiHeight == 0);
-    item(ai, ID_AI_1080, L"1080p  (clean-up only, lightest)", g_set.aiHeight == 1080);
-    item(ai, ID_AI_1440, L"1440p", g_set.aiHeight == 1440);
-    item(ai, ID_AI_2160, L"4K", g_set.aiHeight == 2160);
-
-    HMENU sharp = CreatePopupMenu();
-    for (int percent : {0, 30, 50, 70, 85, 100})
-        item(sharp, ID_SHARP_BASE + percent, percent ? std::to_wstring(percent) + L"%" : L"Off", g_set.sharpness == percent);
-    AppendMenuW(sharp, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(sharp, MF_STRING | MF_GRAYED, 0, L"Fine-tune with the [ and ] keys");
+    HMENU open = CreatePopupMenu();
+    item(open, ID_OPEN_SCREENSHOTS, L"Screenshots", false);
+    item(open, ID_OPEN_RECORDINGS, L"Recordings", false);
+    item(open, ID_OPEN_LOG, L"Log file", false);
 
     HMENU menu = CreatePopupMenu();
-    AppendMenuW(menu, MF_POPUP, (UINT_PTR)video, L"Video source");
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)video, L"Video");
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)audio, L"Audio");
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)quality, L"Quality");
-    AppendMenuW(menu, MF_POPUP, (UINT_PTR)audio, L"Audio source");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)scaling, L"Scaling");
-    AppendMenuW(menu, MF_POPUP | (g_set.scaling == 4 ? 0 : MF_GRAYED), (UINT_PTR)ai, L"AI resolution");
-    AppendMenuW(menu, MF_POPUP | (g_set.scaling >= 3 ? 0 : MF_GRAYED), (UINT_PTR)sharp, L"Sharpness");
-    item(menu, ID_SMOOTH, L"Smooth motion (frame generation)\tG", g_set.smoothMotion);
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    item(menu, ID_SMOOTH, L"Smooth motion\tG", g_set.smoothMotion);
     item(menu, ID_ASPECT, L"Keep aspect ratio\tA", g_set.keepAspect);
-    item(menu, ID_TEARING, L"Lowest latency (may tear)", g_set.allowTearing);
+    item(menu, ID_TEARING, L"Allow tearing", g_set.allowTearing);
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     item(menu, ID_RECORD, g_ui.recording ? L"Stop recording\tR" : L"Record\tR", false);
-    item(menu, ID_OPEN_SCREENSHOTS, L"Open screenshots folder", false);
-    item(menu, ID_OPEN_RECORDINGS, L"Open recordings folder", false);
-    item(menu, ID_OPEN_LOG, L"Open log file", false);
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)open, L"Open");
     item(menu, ID_EXIT, L"Exit", false);
 
     g_menuOpen = true;
@@ -645,6 +668,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int showCmd) {
         MessageBoxW(g_hwnd, L"CapView couldn't start Direct3D on this PC.", L"CapView", MB_ICONERROR);
         return 1;
     }
+    UseDarkMenus();
     PushOptions();
     g_renderer.SetStatus(L"Looking for your capture card…", L"");
 
